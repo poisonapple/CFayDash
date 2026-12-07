@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { fastSyncClock } from '../test-support/sync-clock.js';
 import assert from 'node:assert/strict';
 import { GMAIL_ACCOUNT, connectGmail, forgetGmail, loadGmail } from '../src/gmail.js';
 
@@ -48,6 +49,7 @@ function message(from, date, snippet, subject, labelIds) {
 }
 
 test('Gmail sync reads recent threads with bounded fields, tracks replies, and skips vanished threads', async t => {
+  fastSyncClock(t);
   const from = '"Jamal, Alex" <alex@outpost.example>';
   const thread1 = {
     id: 't1', messages: [

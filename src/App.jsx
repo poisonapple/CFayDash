@@ -138,9 +138,15 @@ function Workspace({mailbox}) {
         <div className="page-head"><div><h1>{sections[view].title}</h1><p>{sections[view].description}</p></div>
           <div className="heading-actions">{mailbox.live && <button className="icon-button refresh" title="Refresh Gmail" aria-label="Refresh Gmail" disabled={mailbox.busy || mailbox.coolingDown} onClick={async()=>{if (!await mailbox.refresh()) setAccount(true);}}><RefreshCw size={16}/></button>}<Period days={days} onChange={setDays}/></div>
         </div>
-        {mailbox.hasMore && <div className="sync-coverage">
-          <span>Loaded {entries.length} recent threads</span>
-          <button className="text-action" disabled={mailbox.busy || mailbox.coolingDown} onClick={async()=>{if (!await mailbox.loadMore()) setAccount(true);}}>{mailbox.busy ? 'Loading…' : 'Load more'}</button>
+        {(mailbox.hasMore || mailbox.progress || mailbox.resumeAt || mailbox.failedLimit) && <div className="sync-coverage">
+          <span>Loaded {entries.length} recent {entries.length === 1 ? 'thread' : 'threads'}</span>
+          {mailbox.resumeAt ? <>
+            <span role="status">Gmail paused these reads. Resuming at {new Date(mailbox.resumeAt).toLocaleTimeString()}.</span>
+            <button className="text-action" onClick={mailbox.cancelResume}>Cancel retry</button>
+          </> : mailbox.busy && mailbox.progress ? <span>Checked {mailbox.progress.processed} of {mailbox.progress.total} conversations…</span>
+          : <button className="text-action" disabled={mailbox.busy || mailbox.coolingDown} onClick={mailbox.failedLimit ? mailbox.refresh : mailbox.loadMore}>
+              {mailbox.busy ? 'Loading…' : mailbox.failedLimit ? 'Resume loading' : 'Load more'}
+            </button>}
         </div>}
         {mailbox.error && !account && <button className="connection-notice" onClick={()=>setAccount(true)}>{mailbox.error} · Manage connection</button>}
         {view==='Overview' ? <>
