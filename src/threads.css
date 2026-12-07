@@ -1,4 +1,11 @@
 .thread-list { list-style: none; margin: 0; padding: 0; }
+.thread-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; padding-top: 16px; border-top: 1px solid var(--line); }
+.thread-page-status { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.thread-page-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.thread-page-actions button { min-height: 36px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; }
+.thread-page-actions button:hover:not(:disabled) { background: #edf2ec; color: var(--purple); }
+.thread-page-actions button:disabled { opacity: .45; cursor: default; }
+.thread-page-actions button:focus-visible { outline: 2px solid var(--purple); outline-offset: 2px; }
 .thread-row { display: flex; align-items: center; gap: 12px; min-width: 0; border-top: 1px solid var(--line); }
 .thread-open, .thread-tool { border: 0; font: inherit; color: var(--ink); background: transparent; cursor: pointer; }
 .thread-open { display: grid; grid-template-columns: auto minmax(100px, 1fr) minmax(98px, 15%) minmax(50px, 9%); gap: clamp(9px, 1.2vw, 20px); align-items: center; padding: 13px 0; flex: 1; min-width: 0; text-align: left; }

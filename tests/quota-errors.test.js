@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GMAIL_ACCOUNT, connectGmail, loadGmail } from '../src/gmail.js';
 
+const range = { startMs: 0, endMs: 100000 };
+
 const now = Date.UTC(2027, 0, 1);
 const token = 'private-test-token';
 const privateId = 'private-inferrable-thread-id';
@@ -12,7 +14,7 @@ const legacy = reason => ({ errors: [{ reason }] });
 async function listingError(t, status, error, headers = {}) {
   t.mock.method(Date, 'now', () => now);
   const calls = t.mock.method(globalThis, 'fetch', async () => Response.json({ error }, { status, headers }));
-  const result = await loadGmail(session()).then(() => assert.fail('Expected a Gmail API error'), error => error);
+  const result = await loadGmail(session(), range).then(() => assert.fail('Expected a Gmail API error'), error => error);
   assert.equal(calls.mock.callCount(), 1, 'Do not retry a rejected list automatically');
   return result;
 }
@@ -102,7 +104,7 @@ test('a quota rejection during a detail fetch omits thread IDs and unsafe reason
   t.mock.method(globalThis, 'fetch', async url => url.pathname.endsWith('/' + privateId)
     ? Response.json({ error: legacy(privateId) }, { status: 429 })
     : Response.json({ threads: [{ id: privateId }] }));
-  await assert.rejects(loadGmail(session()), error => {
+  await assert.rejects(loadGmail(session(), range), error => {
     assert.equal(error.code, 'GMAIL_QUOTA');
     assert.match(error.message, /reading a conversation \(HTTP 429\)/);
     assert.doesNotMatch(error.message, /private/);

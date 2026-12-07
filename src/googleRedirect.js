@@ -1,5 +1,6 @@
 // Google OAuth's JavaScript token flow returns its short-lived grant in the URL fragment.
-// The only value retained across the navigation is a single consent attempt's CSRF binding.
+// The selected dates travel with the one-time consent state in this tab.
+import { validRange } from './dateWindow.js';
 const PENDING_KEY = 'fayfolio.google.redirect.v1';
 const TTL_MS = 15 * 60 * 1000;
 const SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
@@ -17,7 +18,7 @@ export function getGoogleRedirectUri() {
   return url.origin + url.pathname;
 }
 
-export function beginGoogleRedirect(clientId) {
+export function beginGoogleRedirect(clientId, range) {
   const id = String(clientId ?? '').trim();
   if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(id)) {
     throw new Error('Enter a valid Google OAuth web client ID before connecting Gmail.');
@@ -26,7 +27,9 @@ export function beginGoogleRedirect(clientId) {
   const bytes = window.crypto.getRandomValues(new Uint8Array(32));
   const state = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   try {
-    window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ state, uri, createdAt: Date.now() }));
+    const pending = { state, uri, createdAt: Date.now() };
+    if (validRange(range)) pending.range = { startMs: range.startMs, endMs: range.endMs, days: range.days };
+    window.sessionStorage.setItem(PENDING_KEY, JSON.stringify(pending));
   } catch {
     throw new Error('Allow session storage in this tab so the dashboard can verify Google sign-in.');
   }
@@ -102,5 +105,10 @@ export function takeGoogleRedirect() {
   if (params.get('token_type')?.toLowerCase() !== 'bearer' || !/^[A-Za-z0-9._~+\/-]+=*$/.test(token)
     || !/^\d+$/.test(expiry) || seconds <= 0 || !Number.isSafeInteger(seconds * 1000 + Date.now())) return invalidGrant();
   if (scope !== SCOPE) return { error: 'Google must grant the requested Gmail read-only permission. Connect Gmail again.' };
-  return { grant: { access_token: token, expires_in: seconds, token_type: 'Bearer', scope } };
+  const result = { grant: { access_token: token, expires_in: seconds, token_type: 'Bearer', scope } };
+  if (validRange(pending.range)) {
+    const { startMs, endMs, days } = pending.range;
+    result.range = { startMs, endMs, days: [7, 30, 90].includes(days) ? days : null };
+  }
+  return result;
 }

@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ArrowUpRight, Bookmark, CalendarDays, ChevronDown, ChevronRight, GalleryHorizontalEnd, Inbox, LayoutGrid, Mail, Menu, MessageCircleReply, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, ArrowUpRight, Bookmark, ChevronDown, ChevronRight, GalleryHorizontalEnd, Inbox, LayoutGrid, Mail, Menu, MessageCircleReply, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { Overview } from './Overview.jsx';
 import { ThreadList, ThreadDetail } from './Threads.jsx';
 import { MailboxDialog, MailboxSignIn, useMailbox } from './Mailbox.jsx';
 import { readPreferences, writePreferences } from './store.js';
+import WindowPicker from './WindowPicker.jsx';
 
 const sections = {
   Overview: {icon: LayoutGrid, title: 'Workspace overview', description: 'A snapshot of your inbox activity and opportunities.'},
@@ -40,8 +41,21 @@ function Sidebar({view, navigate, savedCount, onAccount, mobile, close}) {
   </>;
 }
 
-function Period({days,onChange}) {
-  return <label className="period"><CalendarDays size={16}/><select aria-label="Date range" value={days} onChange={e => onChange(Number(e.target.value))}>{[7,30,90].map(n => <option key={n} value={n}>Last {n} days</option>)}</select><ChevronDown size={14}/></label>;
+function SyncCoverage({mailbox}) {
+  const {entries, progress, complete, busy, paused, coolingDown, resumeAt} = mailbox;
+  const count = entries.length.toLocaleString() + (entries.length === 1 ? ' thread' : ' threads');
+  let status;
+  if (resumeAt) status = 'Gmail paused these reads. Resuming at ' + new Date(resumeAt).toLocaleTimeString() + '.';
+  else if (busy) status = progress?.phase === 'reading'
+    ? 'Checking ' + progress.processed.toLocaleString() + ' of ' + progress.total.toLocaleString() + ' conversations…'
+    : 'Looking for conversations…';
+  else if (paused) status = 'Loading paused.';
+  return <div className="sync-coverage">
+    <span>{complete ? 'All ' + count + ' loaded' : 'Loaded ' + count}</span>
+    {status && <span>{status}</span>}
+    {busy && <button className="text-action" onClick={mailbox.pause}>Pause</button>}
+    {!busy && !complete && <button className="text-action" disabled={coolingDown} onClick={mailbox.resume}>Resume loading</button>}
+  </div>;
 }
 
 function Filters({category,setCategory,stage,setStage,view,unread,setUnread}) {
@@ -74,7 +88,6 @@ export function App({ consumeGoogleReturn }) {
 // Mount private UI state only after Google has verified the mailbox.
 function Workspace({mailbox}) {
   const [view,setView] = useState(currentView);
-  const [days,setDays] = useState(30);
   const [query,setQuery] = useState('');
   const [category,setCategory] = useState('');
   const [stage,setStage] = useState('');
@@ -84,18 +97,16 @@ function Workspace({mailbox}) {
   const [mobile,setMobile] = useState(false);
   const [prefs,setPreferences] = useState(() => readPreferences('gmail'));
   const searchRef = useRef(null);
-  const entries = mailbox.entries.map(entry => {
-    const edit = prefs[entry.id] || {};
+  const entries = useMemo(() => mailbox.entries.map(entry => {
+    const edit = prefs[entry.id];
+    if (!edit) return entry;
     const reviewed = edit.reviewedThrough != null && edit.reviewedThrough >= entry.timestamp;
     return {...entry, ...edit, needsReply: entry.needsReply && !reviewed};
-  });
-  const saved = new Set(entries.filter(entry => entry.saved).map(entry=>entry.id));
+  }), [mailbox.entries, prefs]);
+  const saved = useMemo(() => new Set(entries.filter(entry => entry.saved).map(entry=>entry.id)), [entries]);
   const detail = entries.find(entry=>entry.id === detailId);
-  const beginning = new Date();
-  beginning.setHours(0,0,0,0); beginning.setDate(beginning.getDate() - days + 1);
-  const periodEntries = entries.filter(entry => entry.timestamp >= beginning);
   const lower = query.trim().toLowerCase();
-  const visible = periodEntries.filter(entry =>
+  const visible = entries.filter(entry =>
     (view !== 'Opportunities' || entry.opportunity) && (view !== 'Saved' || saved.has(entry.id)) && (view !== 'Needs a reply' || entry.needsReply)
     && (!unread || entry.unread) && (!category || entry.category === category) && (!stage || entry.stage===stage)
     && (!lower || [entry.contact,entry.email,entry.title,entry.org,entry.summary,entry.category].join(' ').toLowerCase().includes(lower)));
@@ -125,6 +136,8 @@ function Workspace({mailbox}) {
   const listProps = {saved,onSave,onOpen:entry=>setDetailId(entry.id)};
   const onCategory = name => { navigate('Opportunities'); setCategory(name); };
   const onSearch = value => {if (view !== 'Activity') navigate('Activity');setQuery(value);};
+  const changeWindow = range => { setDetailId(null); mailbox.changeWindow(range); };
+  const registerKey = JSON.stringify([mailbox.range.startMs, mailbox.range.endMs, view, lower, category, stage, unread]);
   return <div className="app-shell">
     <Sidebar view={view} navigate={navigate} savedCount={saved.size} onAccount={()=>{setAccount(true);setMobile(false);}} mobile={mobile} close={()=>setMobile(false)} />
     <div className="workspace">
@@ -136,26 +149,17 @@ function Workspace({mailbox}) {
       </header>
       <main>
         <div className="page-head"><div><h1>{sections[view].title}</h1><p>{sections[view].description}</p></div>
-          <div className="heading-actions">{mailbox.live && <button className="icon-button refresh" title="Refresh Gmail" aria-label="Refresh Gmail" disabled={mailbox.busy || mailbox.coolingDown} onClick={async()=>{if (!await mailbox.refresh()) setAccount(true);}}><RefreshCw size={16}/></button>}<Period days={days} onChange={setDays}/></div>
+          <div className="heading-actions"><button className="icon-button refresh" title="Refresh Gmail" aria-label="Refresh Gmail" disabled={mailbox.busy || mailbox.coolingDown} onClick={mailbox.refresh}><RefreshCw size={16}/></button><WindowPicker range={mailbox.range} onChange={changeWindow}/></div>
         </div>
-        {(mailbox.hasMore || mailbox.progress || mailbox.resumeAt || mailbox.failedLimit) && <div className="sync-coverage">
-          <span>Loaded {entries.length} recent {entries.length === 1 ? 'thread' : 'threads'}</span>
-          {mailbox.resumeAt ? <>
-            <span role="status">Gmail paused these reads. Resuming at {new Date(mailbox.resumeAt).toLocaleTimeString()}.</span>
-            <button className="text-action" onClick={mailbox.cancelResume}>Cancel retry</button>
-          </> : mailbox.busy && mailbox.progress ? <span>Checked {mailbox.progress.processed} of {mailbox.progress.total} conversations…</span>
-          : <button className="text-action" disabled={mailbox.busy || mailbox.coolingDown} onClick={mailbox.failedLimit ? mailbox.refresh : mailbox.loadMore}>
-              {mailbox.busy ? 'Loading…' : mailbox.failedLimit ? 'Resume loading' : 'Load more'}
-            </button>}
-        </div>}
+        <SyncCoverage mailbox={mailbox}/>
         {mailbox.error && !account && <button className="connection-notice" onClick={()=>setAccount(true)}>{mailbox.error} · Manage connection</button>}
         {view==='Overview' ? <>
-          <Overview entries={periodEntries} days={days} onNavigate={navigate} onCategory={onCategory}/>
+          <Overview entries={entries} range={mailbox.range} onNavigate={navigate} onCategory={onCategory}/>
           <section className="list-panel"><div className="panel-heading"><h2>Recent activity</h2><button className="text-action" onClick={()=>navigate('Activity')}>View all <ArrowRight size={15}/></button></div>
-            <ThreadList entries={periodEntries} compact {...listProps} emptyTitle="No recent threads" emptyText="Choose a longer date range to see earlier activity."/></section>
+            <ThreadList entries={entries} compact {...listProps} emptyTitle={mailbox.complete ? 'No activity in this date range' : 'No threads loaded yet'} emptyText={mailbox.complete ? 'Choose another date range to see more activity.' : undefined}/></section>
         </> : <section className="list-panel register"><div className="panel-heading"><h2>{view==='Opportunities' ? 'Opportunity register' : query ? 'Search results' : view==='Saved' ? 'Bookmarks' : 'Conversations'}</h2><span className="total">{visible.length} {visible.length===1?'thread':'threads'}</span></div>
           <Filters {...{category,setCategory,stage,setStage,view,unread,setUnread}} />
-          <ThreadList entries={visible} showStage={view === 'Opportunities'} {...listProps} emptyTitle={view === 'Saved' && !saved.size?'No saved threads yet':'No matching threads'} emptyText={view === 'Saved' && !saved.size?'Use the bookmark beside a conversation to save it here.':'Try another date range or update your filters.'}/>
+          <ThreadList key={registerKey} entries={visible} showStage={view === 'Opportunities'} {...listProps} emptyTitle={!mailbox.complete ? 'No matching threads loaded yet' : view === 'Saved' && !saved.size?'No saved threads in this range':'No matching threads'} emptyText={mailbox.complete ? (view === 'Saved' && !saved.size?'Use the bookmark beside a conversation to save it here.':'Try another date range or update your filters.') : undefined}/>
         </section>}
       </main>
     </div>

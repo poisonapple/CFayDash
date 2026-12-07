@@ -1,8 +1,9 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ArrowUpRight, Bookmark, Check, CheckCheck, ChevronDown, Inbox, Mail, Plus, X } from 'lucide-react';
 import './threads.css';
 
 const stages = ['New', 'In progress', 'Follow up', 'Closed'];
+const PAGE_SIZE = 50;
 const categoryStyles = {
   Partnership: 'violet',
   Project: 'green',
@@ -32,10 +33,32 @@ function SaveButton({ entry, saved, onSave }) {
 }
 
 export function ThreadList({ entries, saved, onSave, onOpen, compact = false, showStage = false, emptyTitle = 'No threads found', emptyText }) {
+  const [page, setPage] = useState(0);
+  const listId = useId();
+  const listRef = useRef(null);
+  const focusNewPage = useRef(false);
+  const pageCount = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const start = compact ? 0 : currentPage * PAGE_SIZE;
+  const shown = entries.slice(start, start + (compact ? 5 : PAGE_SIZE));
+  useEffect(() => {
+    // Removing the last result on a page should reveal the preceding page.
+    if (page !== currentPage) setPage(currentPage);
+  }, [page, currentPage]);
+  useEffect(() => {
+    if (!focusNewPage.current) return;
+    focusNewPage.current = false;
+    listRef.current?.querySelector('.thread-open')?.focus({ preventScroll: true });
+    listRef.current?.scrollIntoView({ block: 'start' });
+  }, [currentPage]);
+  function changePage(next) {
+    focusNewPage.current = true;
+    setPage(next);
+  }
   if (!entries.length) {
     return <div className="thread-empty"><Inbox size={25} strokeWidth={1.6} /><strong>{emptyTitle}</strong>{emptyText && <p>{emptyText}</p>}</div>;
   }
-  return <ul className="thread-list">{(compact ? entries.slice(0, 5) : entries).map(entry =>
+  return <><ul ref={listRef} id={listId} className="thread-list">{shown.map(entry =>
     <li key={entry.id} className="thread-row">
       <button className={showStage ? 'thread-open with-stage' : 'thread-open'} onClick={() => onOpen(entry)}>
         <Avatar entry={entry} />
@@ -46,7 +69,20 @@ export function ThreadList({ entries, saved, onSave, onOpen, compact = false, sh
       </button>
       <SaveButton entry={entry} saved={saved} onSave={onSave} />
     </li>
-  )}</ul>;
+  )}</ul>
+    {!compact && pageCount > 1 && <nav className="thread-pagination" aria-label="Conversation pages">
+      <div className="thread-page-status" role="status">
+        <span>{(start + 1).toLocaleString()}–{(start + shown.length).toLocaleString()} of {entries.length.toLocaleString()} threads</span>
+        <span>Page {(currentPage + 1).toLocaleString()} of {pageCount.toLocaleString()}</span>
+      </div>
+      <div className="thread-page-actions">
+        <button aria-controls={listId} disabled={currentPage === 0} onClick={() => changePage(0)}>First</button>
+        <button aria-controls={listId} disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)}>Previous</button>
+        <button aria-controls={listId} disabled={currentPage === pageCount - 1} onClick={() => changePage(currentPage + 1)}>Next</button>
+        <button aria-controls={listId} disabled={currentPage === pageCount - 1} onClick={() => changePage(pageCount - 1)}>Last</button>
+      </div>
+    </nav>}
+  </>;
 }
 
 export function ThreadDetail({ entry, saved, onSave, onClose, onStage, onOpportunity, onReplyReviewed }) {

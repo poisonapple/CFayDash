@@ -1,5 +1,6 @@
-import React, { useId, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { Mail, MessageCircle, Sparkle } from 'lucide-react';
+import { summarizePeriod } from './chart-period.js';
 import './overview.css';
 
 const categories = [
@@ -9,32 +10,6 @@ const categories = [
   ['Introduction', '#b5a4c6'],
   ['Other', '#a1a6b5'],
 ];
-
-const dateLabel = (date) => date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-
-function makeBins(entries, days) {
-  // Use local calendar boundaries so a daylight-saving change doesn't shift a thread to another day.
-  const groupDays = Math.max(1, Math.ceil(days / 12));
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - days + 1);
-  const bins = [];
-  for (let offset = 0; offset < days; offset += groupDays) {
-    const begin = new Date(start);
-    begin.setDate(begin.getDate() + offset);
-    const end = new Date(start);
-    end.setDate(end.getDate() + Math.min(offset + groupDays, days));
-    bins.push({ begin, end, activity: 0, opportunities: 0, replies: 0 });
-  }
-  for (const entry of entries) {
-    const bin = bins.find(({ begin, end }) => entry.timestamp >= begin && entry.timestamp < end);
-    if (!bin) continue;
-    bin.activity++;
-    if (entry.opportunity) bin.opportunities++;
-    if (entry.needsReply) bin.replies++;
-  }
-  return { bins, groupDays };
-}
 
 // Horizontal control handles keep the curve within the range of each pair of observed values.
 function linePath(points) {
@@ -51,7 +26,7 @@ function linePath(points) {
 function MiniChart({ values, bars }) {
   const gradient = useId();
   const peak = Math.max(1, ...values);
-  const points = values.map((value, index) => [4 + index / Math.max(1, values.length - 1) * 136, 41 - (value / peak) * 34]);
+  const points = values.map((value, index) => [values.length === 1 ? 72 : 4 + index / (values.length - 1) * 136, 41 - (value / peak) * 34]);
   const path = linePath(points);
   const last = points[points.length - 1];
   return <svg className="ov-mini" viewBox="0 0 144 46" aria-hidden="true" preserveAspectRatio="none">
@@ -63,7 +38,7 @@ function MiniChart({ values, bars }) {
       const height = (value / peak) * 34 + 2;
       return <rect key={index} x={index * step + 1} y={43 - height} width={step - 3} height={height} rx="1.6" fill="currentColor" opacity={value ? '.65' : '.25'} />;
     }) : <>
-      <path d={path + ' L140 44 L4 44 Z'} fill={'url(#' + gradient + ')'} />
+      {points.length > 1 && <path d={path + ' L140 44 L4 44 Z'} fill={'url(#' + gradient + ')'} />}
       <path d={path} fill="none" stroke="currentColor" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
       <circle cx={last[0]} cy={last[1]} r="2.6" fill="white" stroke="currentColor" strokeWidth="1.8" />
     </>}
@@ -78,10 +53,14 @@ function Metric({ label, value, Icon, kind, series, onClick }) {
   </button>;
 }
 
+const fullDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+
 function binLabel({ begin, end }) {
-  const last = new Date(end);
-  last.setDate(last.getDate() - 1);
-  return begin.getTime() === last.getTime() ? dateLabel(begin) : dateLabel(begin) + ' – ' + dateLabel(last);
+  const lastDay = new Date(end.getTime() - 1);
+  if (fullDate.formatRange) return fullDate.formatRange(begin, lastDay);
+  const first = fullDate.format(begin);
+  const last = fullDate.format(lastDay);
+  return first === last ? first : first + ' – ' + last;
 }
 
 function ActivityPulse({ bins, groupDays }) {
@@ -91,11 +70,17 @@ function ActivityPulse({ bins, groupDays }) {
   const step = Math.max(1, Math.ceil(peak / 4));
   const ceiling = Math.max(step * 3, Math.ceil(peak / step) * step);
   const ticks = Array.from({ length: ceiling / step + 1 }, (_, index) => ceiling - index * step);
-  const points = bins.map((bin, i) => [3 + i / Math.max(1, bins.length - 1) * 594, 148 - bin.activity / ceiling * 144]);
+  const points = bins.map((bin, i) => [bins.length === 1 ? 300 : 3 + i / (bins.length - 1) * 594, 148 - bin.activity / ceiling * 144]);
   const path = linePath(points);
   const index = selected === null ? bins.length - 1 : Math.min(selected, bins.length - 1);
   const [pointX, pointY] = points[index];
-  const labels = [...new Set(Array.from({ length: Math.min(5, bins.length) }, (_, i) => Math.round(i * (bins.length - 1) / Math.max(1, Math.min(5, bins.length) - 1))))];
+  const historical = bins[0].begin.getFullYear() !== new Date().getFullYear()
+    || bins[0].begin.getFullYear() !== new Date(bins.at(-1).end.getTime() - 1).getFullYear();
+  const axisDate = new Intl.DateTimeFormat(undefined, groupDays >= 365 ? { year: 'numeric' }
+    : groupDays >= 30 ? { month: 'short', year: 'numeric' }
+    : { month: 'short', day: 'numeric', ...(historical ? { year: '2-digit' } : {}) });
+  const labelCount = Math.min(historical ? 3 : 5, bins.length);
+  const labels = Array.from({ length: labelCount }, (_, i) => Math.round(i * (bins.length - 1) / Math.max(1, labelCount - 1)));
   const readout = binLabel(bins[index]) + ' · ' + bins[index].activity + (bins[index].activity === 1 ? ' thread' : ' threads');
   function track(event) {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -122,13 +107,13 @@ function ActivityPulse({ bins, groupDays }) {
             <defs><linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
               <stop stopColor="#51976d" stopOpacity=".23" /><stop offset="1" stopColor="#51976d" stopOpacity=".035" />
             </linearGradient></defs>
-            <path d={path + ' L597 148 L3 148 Z'} fill={'url(#' + gradient + ')'} />
+            {points.length > 1 && <path d={path + ' L597 148 L3 148 Z'} fill={'url(#' + gradient + ')'} />}
             <path d={path} fill="none" stroke="#2a634a" strokeWidth="2.5" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           </svg>
           <i className="ov-point" style={{ left: pointX / 6 + '%', top: pointY / 1.52 + '%' }} />
           {selected !== null && <span className="ov-tooltip">{readout}</span>}
         </div>
-        <div className="ov-xaxis" aria-hidden="true">{labels.map(i => <span key={i}>{dateLabel(bins[i].begin)}</span>)}</div>
+        <div className="ov-xaxis" aria-hidden="true" style={bins.length === 1 ? {justifyContent: 'center'} : undefined}>{labels.map(i => <span key={i}>{axisDate.format(bins[i].begin)}</span>)}</div>
       </div>
     </div>
     <div className="ov-chart-key"><span className="ov-key-line" />Email threads<span className="ov-frequency">{groupDays === 1 ? 'Daily' : groupDays + '-day intervals'}</span></div>
@@ -162,16 +147,17 @@ function OpportunityMix({ entries, onCategory }) {
   </section>;
 }
 
-export function Overview({entries, days, onNavigate, onCategory}) {
-  const { bins, groupDays } = makeBins(entries, Number(days) || 30);
-  const opportunities = entries.filter(entry => entry.opportunity);
-  const replies = entries.filter(entry => entry.needsReply);
+export function Overview({entries, range, onNavigate, onCategory}) {
+  const { startMs, endMs } = range;
+  const { bins, groupDays, activity, opportunities, replies } = useMemo(
+    () => summarizePeriod(entries, startMs, endMs), [entries, startMs, endMs]
+  );
   return <div className="ov-overview">
     <section className="ov-metrics" aria-label="Inbox summary">
-      <Metric label="Inbox activity" value={entries.length} Icon={Mail} kind="inbox" series={bins.map(b => b.activity)} onClick={() => onNavigate('Activity')} />
+      <Metric label="Inbox activity" value={activity} Icon={Mail} kind="inbox" series={bins.map(b => b.activity)} onClick={() => onNavigate('Activity')} />
       <Metric label="Opportunities" value={opportunities.length} Icon={Sparkle} kind="opportunity" series={bins.map(b => b.opportunities)} onClick={() => onNavigate('Opportunities')} />
-      <Metric label="Needs a reply" value={replies.length} Icon={MessageCircle} kind="reply" series={bins.map(b => b.replies)} onClick={() => onNavigate('Activity', 'Needs a reply')} />
+      <Metric label="Needs a reply" value={replies} Icon={MessageCircle} kind="reply" series={bins.map(b => b.replies)} onClick={() => onNavigate('Activity', 'Needs a reply')} />
     </section>
-    <div className="ov-panels"><ActivityPulse key={days} bins={bins} groupDays={groupDays} /><OpportunityMix entries={opportunities} onCategory={onCategory}/></div>
+    <div className="ov-panels"><ActivityPulse key={startMs + '/' + endMs} bins={bins} groupDays={groupDays} /><OpportunityMix entries={opportunities} onCategory={onCategory}/></div>
   </div>;
 }

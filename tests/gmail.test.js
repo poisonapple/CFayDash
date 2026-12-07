@@ -3,6 +3,8 @@ import { fastSyncClock } from '../test-support/sync-clock.js';
 import assert from 'node:assert/strict';
 import { GMAIL_ACCOUNT, connectGmail, forgetGmail, loadGmail } from '../src/gmail.js';
 
+const range = { startMs: 0, endMs: 100000 };
+
 const clientId = '123456-demo.apps.googleusercontent.com';
 const session = () => ({ email: GMAIL_ACCOUNT, token: 'test-placeholder', expiresAt: Date.now() + 60000 });
 
@@ -39,7 +41,7 @@ test('verified sign-in creates an expiring session and local sign-out preserves 
   forgetGmail(connected);
   assert.equal(connected.token, '');
   assert.equal(revoke.mock.callCount(), 0);
-  await assert.rejects(loadGmail(connected), /Connect/);
+  await assert.rejects(loadGmail(connected, range), /Connect/);
 });
 
 function message(from, date, snippet, subject, labelIds) {
@@ -69,16 +71,16 @@ test('Gmail sync reads recent threads with bounded fields, tracks replies, and s
     assert.equal(init.cache, 'no-store');
     const path = url.pathname.split('/').at(-1);
     if (path === 'threads') {
-      assert.match(url.searchParams.get('q'), /newer_than:90d/);
+      assert.equal(url.searchParams.get('q'), 'after:-1 before:100 -is:chat');
       if (url.searchParams.get('pageToken')) return Response.json({ threads: [{ id: 'bulk' }, { id: 'gone' }] });
-      assert.equal(url.searchParams.get('maxResults'), '100');
+      assert.equal(url.searchParams.get('maxResults'), '500');
       return Response.json({ threads: [{ id: 't1' }, { id: 't2' }], nextPageToken: 'next' });
     }
     assert.equal(url.searchParams.get('fields').includes('body'), false);
     if (path === 'gone') return new Response(null, { status: 404 });
     return Response.json({ t1: thread1, t2: thread2, bulk: mailing }[path]);
   });
-  const results = await loadGmail(session());
+  const results = await loadGmail(session(), range);
   assert.deepEqual(results.map(x => x.id), ['t2','t1','bulk']);
   const [event, project, bulk] = results;
   assert.equal(event.category, 'Event');
@@ -96,9 +98,9 @@ test('Gmail sync reads recent threads with bounded fields, tracks replies, and s
 
 test('Gmail 401 and expired sessions require reconnection', async t => {
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }));
-  await assert.rejects(loadGmail({ ...session(), expiresAt: 1 }), err => err.code === 'AUTH_REQUIRED');
+  await assert.rejects(loadGmail({ ...session(), expiresAt: 1 }, range), err => err.code === 'AUTH_REQUIRED');
   assert.equal(fetch.mock.callCount(), 0);
-  await assert.rejects(loadGmail(session()), err => err.code === 'AUTH_REQUIRED');
+  await assert.rejects(loadGmail(session(), range), err => err.code === 'AUTH_REQUIRED' && err.status === 401);
 });
 
 
@@ -112,9 +114,9 @@ test('a transient profile failure denies the sign-in without withdrawing existin
 test('permission denial requires sign-in but quota exhaustion allows retry', async t => {
   let reason = 'insufficientPermissions';
   t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { errors: [{ reason }] } }, { status: 403 }));
-  await assert.rejects(loadGmail(session()), err => err.code === 'AUTH_REQUIRED');
+  await assert.rejects(loadGmail(session(), range), err => err.code === 'AUTH_REQUIRED');
   reason = 'userRateLimitExceeded';
-  await assert.rejects(loadGmail(session()), err => err.code === 'GMAIL_QUOTA' && /limit/.test(err.message));
+  await assert.rejects(loadGmail(session(), range), err => err.code === 'GMAIL_QUOTA' && /limit/.test(err.message));
 });
 
 test('do not return threads when access expires during sync', async t => {
@@ -124,5 +126,5 @@ test('do not return threads when access expires during sync', async t => {
     s.expiresAt = Date.now() - 1;
     return Response.json({ id: 'mid-read', messages: [message('a@example.com', '1000', 'Private conversation.', 'A subject', ['INBOX'])] });
   });
-  await assert.rejects(loadGmail(s), err => err.code === 'AUTH_REQUIRED');
+  await assert.rejects(loadGmail(s, range), err => err.code === 'AUTH_REQUIRED');
 });

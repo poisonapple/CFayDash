@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Mail, X } from 'lucide-react';
-import { connectGmail, forgetGmail, GMAIL_ACCOUNT, gmailHasMore, loadGmail, prepareGmail, verifyGmailGrant } from './gmail.js';
+import { connectGmail, forgetGmail, GMAIL_ACCOUNT, loadGmail, prepareGmail, restoreGmailCheckpoint, suspendGmail, verifyGmailGrant } from './gmail.js';
 import { beginGoogleRedirect, getGoogleRedirectUri } from './googleRedirect.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
+import { presetWindow, validRange } from './dateWindow.js';
+import WindowPicker from './WindowPicker.jsx';
 
-const PAGE_SIZE = 20;
 const lockedState = {
   entries: [], live: false, locked: true, session: null, busy: false, error: '',
-  quota: null, limit: PAGE_SIZE, hasMore: false, failedLimit: null, progress: null, resumeAt: null
+  quota: null, complete: false, paused: false, progress: null, resumeAt: null
 };
-const expiredMessage = 'Your Gmail session has expired. Sign in again to view your workspace.';
-const quotaInfo = error => error.code === 'GMAIL_QUOTA' ? { kind: error.kind, retryAt: error.retryAt } : null;
+const expiredMessage = 'Your Gmail session has expired. Sign in again to continue.';
+const quotaInfo = error => error.code === 'GMAIL_QUOTA' ? {
+  kind: error.kind, retryAt: error.retryAt, retrySource: error.retrySource,
+  diagnostics: error.diagnostics, reason: error.reason, message: error.message
+} : null;
 
-// A user-initiated expansion may resume once after a short, transient throttle.
-// Waiting here is cancelable so closing the workspace cannot restart a sync.
+function canRetrySoon(quota, session) {
+  return quota?.kind === 'rate' && Number.isFinite(quota.retryAt) &&
+    quota.retryAt - Date.now() <= 120000 && quota.retryAt < session.expiresAt;
+}
+
 function waitForResume(at, signal) {
   return new Promise(resolve => {
     let timer;
@@ -33,39 +40,48 @@ function waitForResume(at, signal) {
 }
 
 export function useMailbox(consumeGoogleReturn) {
-  const [state, setState] = useState(lockedState);
+  const [state, setState] = useState(() => ({ ...lockedState, range: presetWindow(30) }));
   const pending = useRef(null);
   const activeSession = useRef(null);
+  const checkpoint = useRef(null);
+  const selectedRange = useRef(state.range);
+  const lastQuota = useRef(null);
   const retryAt = state.quota?.retryAt;
 
-  // Restore manual controls when the quota window ends.
   useEffect(() => {
     if (!retryAt) return;
     let timer;
     function check() {
-      const remaining = retryAt - Date.now();
       clearTimeout(timer);
+      const remaining = retryAt - Date.now();
       if (remaining > 0) timer = setTimeout(check, Math.min(remaining, 2147483647));
-      else setState(previous => previous.quota?.retryAt === retryAt
-        ? { ...previous, quota: { ...previous.quota, retryAt: null } } : previous);
+      else if (lastQuota.current?.retryAt === retryAt) {
+        const quota = { ...lastQuota.current, retryAt: null };
+        lastQuota.current = quota;
+        setState(previous => ({ ...previous, quota }));
+      }
     }
     check();
     window.addEventListener('focus', check);
     return () => { clearTimeout(timer); window.removeEventListener('focus', check); };
   }, [retryAt]);
 
-  const lock = useCallback((error = '', quota = null) => {
-    pending.current?.controller?.abort();
+  const lock = useCallback((error = '', quota = null, expired = false) => {
+    pending.current?.controller.abort();
+    pending.current = null;
+    checkpoint.current = expired && activeSession.current ? suspendGmail(activeSession.current, selectedRange.current) : null;
     forgetGmail(activeSession.current);
     activeSession.current = null;
-    pending.current = null;
-    setState({ ...lockedState, error, quota });
+    if (!expired) selectedRange.current = presetWindow(30);
+    lastQuota.current = quota;
+    setState({ ...lockedState, range: selectedRange.current, error, quota });
   }, []);
 
   useEffect(() => () => {
-    pending.current?.controller?.abort();
+    pending.current?.controller.abort();
     forgetGmail(activeSession.current);
     pending.current = null;
+    checkpoint.current = null;
     activeSession.current = null;
   }, []);
 
@@ -77,7 +93,7 @@ export function useMailbox(consumeGoogleReturn) {
       clearTimeout(timer);
       if (activeSession.current !== session) return;
       const remaining = session.expiresAt - Date.now();
-      if (remaining <= 0) lock(expiredMessage);
+      if (remaining <= 0) lock(expiredMessage, null, true);
       else timer = setTimeout(checkExpiry, remaining);
     }
     checkExpiry();
@@ -96,66 +112,99 @@ export function useMailbox(consumeGoogleReturn) {
   useEffect(() => {
     const result = consumeGoogleReturn?.();
     if (result?.error) lock(result.error);
-    if (result?.grant) void sync('return', PAGE_SIZE, result.grant);
+    if (result?.grant) {
+      const range = result.range;
+      if (range) {
+        selectedRange.current = range;
+        setState(previous => ({ ...previous, range }));
+      }
+      void sync({ signIn: true, grant: result.grant });
+    }
   }, [consumeGoogleReturn, lock]);
 
-  async function sync(signIn, limit, grant, expanding = false) {
-    if (pending.current || retryAt > Date.now()) return false;
+  async function sync({ signIn = false, grant, refresh = false } = {}) {
+    if (pending.current || (signIn ? activeSession.current : !activeSession.current)) return false;
+    const range = selectedRange.current;
+    const blocked = lastQuota.current;
+    if (blocked?.retryAt > Date.now() && (signIn || !canRetrySoon(blocked, activeSession.current))) return false;
     const operation = { controller: new AbortController() };
+    const signal = operation.controller.signal;
     pending.current = operation;
     let session = activeSession.current;
-    setState(previous => ({ ...previous, busy: true, error: '', quota: null, progress: null, resumeAt: null }));
+    setState(previous => ({ ...previous, busy: true, paused: false, complete: false, error: '' }));
+
+    function receiveProgress({ entries, processed, total, phase, mode }) {
+      if (pending.current !== operation || session !== activeSession.current) return;
+      if (Date.now() >= session.expiresAt) {
+        lock(expiredMessage, null, true);
+        return;
+      }
+      setState(previous => ({
+        ...previous,
+        entries: Array.isArray(entries) ? entries : previous.entries,
+        progress: { processed, total, phase, mode }
+      }));
+    }
+
+    async function waitForQuota(quota) {
+      lastQuota.current = quota;
+      setState(previous => ({ ...previous, quota, resumeAt: quota.retryAt }));
+      const ready = await waitForResume(quota.retryAt, signal);
+      if (!ready || pending.current !== operation) return false;
+      lastQuota.current = null;
+      setState(previous => ({ ...previous, quota: null, resumeAt: null }));
+      return true;
+    }
+
     try {
       if (signIn) {
-        const options = { signal: operation.controller.signal };
-        session = grant
-          ? await verifyGmailGrant(grant, options)
-          : await connectGmail(GOOGLE_CLIENT_ID, options);
+        session = grant ? await verifyGmailGrant(grant, { signal }) : await connectGmail(GOOGLE_CLIENT_ID, { signal });
         if (pending.current !== operation) {
           forgetGmail(session);
           return false;
         }
-        // connectGmail has checked the profile. A later quota error can be retried
-        // with this verified session, without reopening Google's consent popup.
+        if (checkpoint.current) restoreGmailCheckpoint(checkpoint.current, session);
+        checkpoint.current = null;
         activeSession.current = session;
-        setState(previous => ({ ...previous, session }));
+        setState(previous => ({ ...previous, session, live: true, locked: false }));
       }
-      function onProgress({entries, processed, total, mode}) {
-        if (pending.current !== operation) return;
-        setState(previous => {
-          const next = { ...previous, progress: { processed, total, mode } };
-          // Keep the prior complete view while refreshing it. New pages are additive.
-          if (entries?.length) Object.assign(next, { entries, live: true, locked: false });
-          return next;
-        });
+      let waited = false;
+      if (blocked?.retryAt > Date.now()) {
+        if (!await waitForQuota(blocked)) return false;
+        waited = true;
       }
-      const read = () => loadGmail(session, limit, { onProgress });
+      lastQuota.current = null;
+      setState(previous => ({ ...previous, quota: null, resumeAt: null }));
+      const options = { signal, onProgress: receiveProgress };
       let entries;
       try {
-        entries = await read();
+        entries = await loadGmail(session, range, { ...options, refresh });
       } catch (error) {
-        const at = error.retryAt;
-        if (pending.current !== operation || !expanding || error.code !== 'GMAIL_QUOTA' || error.kind !== 'rate'
-          || !Number.isFinite(at) || at - Date.now() > 120000 || at >= session.expiresAt) throw error;
-        setState(previous => ({ ...previous, quota: quotaInfo(error), resumeAt: at }));
-        if (!await waitForResume(at, operation.controller.signal)) throw error;
-        if (pending.current !== operation) return false;
-        setState(previous => ({ ...previous, quota: null, resumeAt: null }));
-        entries = await read();
+        const quota = quotaInfo(error);
+        if (pending.current !== operation || waited || !canRetrySoon(quota, session)) throw error;
+        if (!await waitForQuota(quota)) return false;
+        entries = await loadGmail(session, range, options);
       }
       if (pending.current !== operation) return false;
-      setState({ ...lockedState, entries, session, locked: false, live: true, limit, hasMore: gmailHasMore(session, limit) });
+      if (Date.now() >= session.expiresAt) {
+        lock(expiredMessage, null, true);
+        return false;
+      }
+      setState(previous => ({ ...previous, entries, busy: false, complete: true, paused: false,
+        progress: null, error: '', quota: null, resumeAt: null }));
       return true;
     } catch (error) {
       if (pending.current !== operation) return false;
+      const quota = quotaInfo(error);
       const message = error.message || 'Gmail could not be reached.';
-      if (!session || error.code === 'AUTH_REQUIRED' || session.expiresAt <= Date.now()) {
-        lock(message, quotaInfo(error));
+      if (session && (error.sessionExpiring || session.expiresAt <= Date.now() ||
+        (session === activeSession.current && error.code === 'AUTH_REQUIRED' && error.status === 401))) {
+        lock(expiredMessage, null, true);
+      } else if (error.code === 'AUTH_REQUIRED') {
+        lock(message, quota);
       } else {
-        setState(previous => ({
-          ...previous, busy: false, resumeAt: null, quota: quotaInfo(error), failedLimit: limit,
-          error: message + (previous.progress?.mode === 'refresh' && previous.live ? ' Showing your last successful sync.' : '')
-        }));
+        lastQuota.current = quota;
+        setState(previous => ({ ...previous, busy: false, quota, resumeAt: null, error: message }));
       }
       return false;
     } finally {
@@ -163,20 +212,57 @@ export function useMailbox(consumeGoogleReturn) {
     }
   }
 
+  function changeWindow(range) {
+    if (!validRange(range)) return false;
+    if (range.startMs === selectedRange.current.startMs && range.endMs === selectedRange.current.endMs) {
+      if (range.days === selectedRange.current.days) return false;
+      selectedRange.current = range;
+      setState(previous => ({ ...previous, range }));
+      return true;
+    }
+    if (!activeSession.current) {
+      if (pending.current) return false;
+      selectedRange.current = range;
+      setState(previous => ({ ...previous, range }));
+      return true;
+    }
+    pending.current?.controller.abort();
+    pending.current = null;
+    selectedRange.current = range;
+    const quota = lastQuota.current;
+    setState(previous => ({ ...previous, range, entries: [], progress: null, complete: false,
+      busy: false, paused: false, resumeAt: null, error: quota?.retryAt > Date.now() ? quota.message : '' }));
+    return sync();
+  }
+
+  function refresh() {
+    const range = selectedRange.current;
+    if (range.days) {
+      const current = presetWindow(range.days);
+      if (current.startMs !== range.startMs || current.endMs !== range.endMs) return changeWindow(current);
+    }
+    return sync({ refresh: state.complete });
+  }
+
+  function pause() {
+    if (!activeSession.current || !pending.current) return;
+    pending.current.controller.abort();
+    pending.current = null;
+    setState(previous => ({ ...previous, busy: false, paused: true, complete: false, resumeAt: null }));
+  }
+
   return {
     ...state,
+    canRestore: Boolean(checkpoint.current),
     coolingDown: Boolean(retryAt && retryAt > Date.now()),
-    connect: () => !activeSession.current && sync('popup', PAGE_SIZE),
+    connect: () => sync({ signIn: true }),
     connectInTab: () => {
-      if (activeSession.current || pending.current || retryAt > Date.now()) return;
-      try { beginGoogleRedirect(GOOGLE_CLIENT_ID); }
+      if (activeSession.current || pending.current || lastQuota.current?.retryAt > Date.now()) return;
+      try { beginGoogleRedirect(GOOGLE_CLIENT_ID, selectedRange.current); }
       catch (error) { lock(error.message || 'Google sign-in could not start. Try again.'); }
-      // Leave the form usable if the user presses Back before completing sign-in.
     },
     cancelSignIn: () => { if (!activeSession.current && pending.current) lock('Sign-in canceled. You can try again.'); },
-    refresh: () => sync(false, state.failedLimit ?? state.limit),
-    loadMore: () => sync(false, state.failedLimit ?? Math.min(100, state.limit + PAGE_SIZE), null, true),
-    cancelResume: () => { if (state.resumeAt) pending.current?.controller.abort(); },
+    changeWindow, pause, resume: () => sync(), refresh,
     disconnect: () => lock()
   };
 }
@@ -234,7 +320,9 @@ function MailboxControls({ mailbox, onConnected }) {
       <p>{session
         ? (mailbox.live ? 'Refresh to see new activity from your mailbox.' : busy ? 'Your mailbox is verified. Loading recent conversations…' : 'Your mailbox is verified. You can retry loading it here while this session is active.')
         : 'Sign in with Google to view activity and opportunities from this mailbox. Fayfolio requests read-only Gmail access.'}</p>
-      <p className="mailbox-scope">Starts with the latest 20 threads from the past 90 days. You can load up to 100. Email summaries stay in this tab.</p>
+      <p className="mailbox-scope">Fayfolio reads conversations for your selected date range. Email summaries stay in this tab.</p>
+      {!session && !busy && <div className="mailbox-date-window"><WindowPicker range={mailbox.range} onChange={mailbox.changeWindow}/></div>}
+      {mailbox.canRestore && !session && <p className="mailbox-scope">Pop-up sign-in can resume the saved progress in this tab. Same-tab sign-in keeps your dates and starts a fresh sync.</p>}
       {error && <div className="error" role="alert">{error}
         {quota && <div className="quota-guidance">
           <a href="https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas?project=944869949060" target="_blank" rel="noreferrer">Check this project's Gmail API quotas</a>
@@ -247,7 +335,8 @@ function MailboxControls({ mailbox, onConnected }) {
         <p>Open <code>http://localhost:3000/Fayfolio.html</code> in your browser. In Google Cloud, add <strong>http://localhost:3000</strong> under <strong>Authorized JavaScript origins</strong>.</p>
         <p>If you use a hosted HTTPS dashboard, open it in its own browser tab and use the origin shown there.</p>
       </section> : session ? <div className="dialog-actions">
-        <button className="button-primary" type="button" disabled={busy || coolingDown} onClick={() => mailbox.refresh()}>{busy ? 'Loading…' : mailbox.live ? 'Refresh mailbox' : 'Retry inbox sync'}</button>
+        <button className="button-primary" type="button" disabled={busy || coolingDown} onClick={() => mailbox.refresh()}>{busy ? 'Loading…' : mailbox.complete ? 'Refresh mailbox' : 'Resume inbox sync'}</button>
+        {busy && <button className="button-secondary" type="button" onClick={mailbox.pause}>Pause sync</button>}
         <button className="button-secondary" type="button" onClick={() => mailbox.disconnect()}>Sign out</button>
       </div> : <form onSubmit={submit}>
         <div className="dialog-actions">

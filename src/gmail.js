@@ -1,8 +1,11 @@
+import { validRange } from './dateWindow.js';
+
 export const GMAIL_ACCOUNT = 'ccrystalfay@gmail.com';
 const READ_ONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 const GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me/';
 const GIS_SCRIPT = 'https://accounts.google.com/gsi/client';
-const THREAD_LIMIT = 100;
+const PAGE_SIZE = 500;
+const verifiedSessions = new WeakSet();
 let gisLoader;
 
 export function prepareGmail() {
@@ -152,7 +155,7 @@ async function gmailGet(token, path, params = {}, signal) {
       if (signal?.aborted) throw signInCancelled();
       throw new Error('Gmail could not be reached. Check your connection and try again.');
     }
-    if (response.status === 401) throw authError('Your Gmail session has expired. Connect again to refresh the dashboard.');
+    if (response.status === 401) throw Object.assign(authError('Your Gmail session has expired. Connect again to refresh the dashboard.'), { status: 401 });
     if (response.status === 403 || response.status === 429) {
       const body = await response.json().catch(() => null);
       const quota = quotaError(response, body?.error || {}, path);
@@ -229,6 +232,7 @@ export async function verifyGmailGrant(result, { signal } = {}) {
       throw authError('Choose ' + GMAIL_ACCOUNT + ' in Google sign-in. This dashboard is limited to that mailbox.');
     }
     requireGmailSession(session);
+    verifiedSessions.add(session);
     return session;
   } catch (error) {
     forgetGmail(session);
@@ -241,6 +245,7 @@ export async function verifyGmailGrant(result, { signal } = {}) {
 export function forgetGmail(session) {
   if (!session) return;
   discardSyncSession(session);
+  verifiedSessions.delete(session);
   session.token = '';
   session.expiresAt = 0;
 }
@@ -307,10 +312,13 @@ function threadDigest(count, senderName, latestIsOwn, excerpt, previousRequest, 
   return parts.join(' ');
 }
 
-function summarizeThread(thread) {
-  const messages = (thread.messages || []).filter(msg =>
-    !msg.labelIds?.some(label => ['SPAM','TRASH','DRAFT'].includes(label))
-  ).sort((a, b) => Number(a.internalDate) - Number(b.internalDate));
+function eligibleMessages(thread) {
+  return (thread.messages || []).filter(msg => msg.internalDate != null && Number.isFinite(Number(msg.internalDate))
+    && !msg.labelIds?.some(label => ['SPAM','TRASH','DRAFT'].includes(label)))
+    .sort((a, b) => Number(a.internalDate) - Number(b.internalDate));
+}
+
+function summarizeThread(thread, messages) {
   if (!messages.length) return null;
   const latest = messages.at(-1);
   const isOwn = msg => msg.labelIds?.includes('SENT') || address(header(msg, 'from')).email === GMAIL_ACCOUNT;
@@ -354,177 +362,222 @@ function requireGmailSession(session) {
 }
 
 const syncSessions = new WeakMap();
+const checkpoints = new WeakMap();
 const DETAIL_INTERVAL_MS = 2000;
-const INITIAL_DETAIL_ALLOWANCE = 2;
 
 function discardSyncSession(session) {
   const state = syncSessions.get(session);
   syncSessions.delete(session);
-  state?.cancelWait?.();
-  state?.controller.abort();
+  state?.active?.controller.abort();
 }
 
-function requireSyncSession(session, state) {
+// Keep only in-tab date-range work when OAuth expires. A verified replacement grant is mandatory.
+export function suspendGmail(session, range) {
+  const state = syncSessions.get(session);
+  const key = range.startMs + ':' + range.endMs;
+  const record = state?.ranges.get(key);
+  const handle = verifiedSessions.has(session) && state?.token === session?.token && record?.pending ? {} : null;
+  if (handle) checkpoints.set(handle, { ranges: new Map([[key, record]]), budget: state.budget, wholeThreads: new Map() });
+  forgetGmail(session);
+  return handle;
+}
+
+export function restoreGmailCheckpoint(handle, session) {
+  const snapshot = checkpoints.get(handle);
+  if (!snapshot || !verifiedSessions.has(session) || syncSessions.has(session)) return false;
   requireGmailSession(session);
-  if (session.token !== state.token || syncSessions.get(session) !== state) {
-    throw authError('Your Gmail session changed. Refresh with the connected account.');
+  checkpoints.delete(handle);
+  syncSessions.set(session, { ...snapshot, token: session.token, active: null });
+  return true;
+}
+
+function requireJob(session, state, job) {
+  requireGmailSession(session);
+  if (syncSessions.get(session) !== state || state.token !== session.token) {
+    throw authError('Your Gmail session changed. Connect Gmail again.');
   }
+  job.controller.signal.throwIfAborted();
+}
+
+function sortedEntries(snapshot) {
+  return Array.from(snapshot.results.values(), row => row.entry).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
 }
 
 function newSnapshot() {
-  return { threads: new Map(), results: new Map(), pageToken: '', listed: false };
+  return { threads: new Map(), results: new Map(), pageToken: '', receivedPages: new Set(), listed: false };
 }
 
-async function listSnapshot(session, state, snapshot) {
+async function listSnapshot(session, state, job, snapshot, range) {
+  const after = Math.floor(range.startMs / 1000) - 1;
+  const before = Math.ceil(range.endMs / 1000);
   while (!snapshot.listed) {
-    requireSyncSession(session, state);
+    requireJob(session, state, job);
+    // Gmail's search works in seconds; widen the exclusive start, then apply exact ms bounds per message.
     const page = await gmailGet(state.token, 'threads', {
-      q: 'newer_than:90d -is:chat',
-      maxResults: String(THREAD_LIMIT - snapshot.threads.size),
-      fields: 'threads(id,historyId),nextPageToken',
+      q: 'after:' + after + ' before:' + before + ' -is:chat',
+      maxResults: String(PAGE_SIZE), fields: 'threads(id,historyId),nextPageToken',
       ...(snapshot.pageToken ? { pageToken: snapshot.pageToken } : {})
-    }, state.controller.signal);
-    requireSyncSession(session, state);
-    for (const thread of page.threads || []) {
-      if (thread.id) snapshot.threads.set(thread.id, thread.historyId);
-      if (snapshot.threads.size >= THREAD_LIMIT) break;
+    }, job.controller.signal);
+    requireJob(session, state, job);
+    if (page.nextPageToken && snapshot.receivedPages.has(page.nextPageToken)) {
+      throw Object.assign(new Error('Gmail repeated a page of results. Retry this date range to start a new listing.'), { code: 'REPEATED_PAGE' });
+    }
+    for (const { id, historyId } of page.threads || []) {
+      if (id) snapshot.threads.set(id, historyId);
     }
     snapshot.pageToken = page.nextPageToken;
-    snapshot.listed = !snapshot.pageToken || snapshot.threads.size >= THREAD_LIMIT;
+    snapshot.listed = !page.nextPageToken;
+    if (page.nextPageToken) snapshot.receivedPages.add(page.nextPageToken);
   }
 }
 
-async function takeDetailSlot(session, state) {
-  requireSyncSession(session, state);
-  const delay = Math.max(0, Math.ceil(state.nextDetailAt - performance.now()));
+async function takeDetailSlot(session, state, job) {
+  requireJob(session, state, job);
+  const { budget } = state;
+  const delay = Math.max(0, Math.ceil(budget.nextAt - performance.now()));
   if (delay > 0) {
     if (Date.now() + delay >= session.expiresAt) {
-      throw authError('Your Gmail session is expiring. Connect again to continue.');
+      throw Object.assign(authError('Your Gmail session is expiring. Connect again to continue.'), { sessionExpiring: true });
     }
+    const signal = job.controller.signal;
     await new Promise(resolve => {
-      const timer = setTimeout(resolve, delay);
-      state.cancelWait = () => { clearTimeout(timer); resolve(); };
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, delay);
+      signal.addEventListener('abort', done, { once: true });
     });
-    state.cancelWait = null;
-    requireSyncSession(session, state);
+    requireJob(session, state, job);
   }
-  if (state.allowance > 0) state.allowance--;
-  if (state.allowance === 0) state.nextDetailAt = performance.now() + DETAIL_INTERVAL_MS;
+  if (budget.allowance > 0) budget.allowance--;
+  if (budget.allowance === 0) budget.nextAt = performance.now() + DETAIL_INTERVAL_MS;
 }
 
-async function readThread(session, state, snapshot, id, listedVersion) {
-  requireSyncSession(session, state);
-  const cached = state.lastSnapshot?.results.get(id);
-  if (listedVersion && cached?.historyId === listedVersion) {
-    snapshot.results.set(id, cached);
-    return;
-  }
-  await takeDetailSlot(session, state);
-  requireSyncSession(session, state);
+async function readThread(session, state, job, id, version, range, previous) {
+  if (version && previous?.historyId === version) return previous;
+  const whole = state.wholeThreads.get(id);
+  if (version && whole?.historyId === version && range.startMs <= whole.first && whole.last < range.endMs) return whole;
+  await takeDetailSlot(session, state, job);
+  requireJob(session, state, job);
   try {
     const thread = await gmailGet(state.token, 'threads/' + encodeURIComponent(id), {
-      format: 'full',
-      fields: 'id,historyId,messages(internalDate,labelIds,snippet,payload/headers)'
-    }, state.controller.signal);
-    requireSyncSession(session, state);
-    snapshot.results.set(id, {
-      historyId: thread.historyId || listedVersion,
-      entry: summarizeThread(thread)
-    });
+      format: 'full', fields: 'id,historyId,messages(internalDate,labelIds,snippet,payload/headers)'
+    }, job.controller.signal);
+    requireJob(session, state, job);
+    const eligible = eligibleMessages(thread);
+    const selected = eligible.filter(msg => Number(msg.internalDate) >= range.startMs && Number(msg.internalDate) < range.endMs);
+    const row = { historyId: thread.historyId || version, entry: summarizeThread(thread, selected) };
+    // Only complete, versioned conversations can be reused across different date ranges.
+    if (row.historyId && eligible.length && selected.length === eligible.length) {
+      row.first = Number(eligible[0].internalDate);
+      row.last = Number(eligible.at(-1).internalDate);
+      state.wholeThreads.set(id, row);
+    } else if (whole?.historyId !== row.historyId) {
+      state.wholeThreads.delete(id);
+    }
+    return row;
   } catch (error) {
-    // A deleted thread is complete for this listing but must never enter the refresh cache.
-    if (error.status !== 404) throw error;
-    snapshot.results.set(id, { entry: null });
+    if (error.status === 404) {
+      requireJob(session, state, job);
+      state.wholeThreads.delete(id);
+      return { entry: null };
+    }
+    throw error;
   }
 }
 
-async function syncSnapshot(session, state, limit) {
-  // Expanding a completed view is part of the same listing. Explicit refresh gets new versions.
-  const expand = state.lastSnapshot && limit > state.lastLimit;
-  const snapshot = state.pending ??= expand ? state.lastSnapshot : newSnapshot();
-  await listSnapshot(session, state, snapshot);
-  const visible = [...snapshot.threads].slice(0, limit);
-  const mode = !state.lastSnapshot ? 'initial' : snapshot === state.lastSnapshot ? 'expand' : 'refresh';
-  function results() {
-    return visible.map(([id]) => snapshot.results.get(id)).filter(Boolean);
-  }
-  function sortedEntries(rows) {
-    return rows.map(row => row.entry).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
-  }
-  function publishProgress() {
-    requireSyncSession(session, state);
-    const rows = results();
-    state.progress = {
-      entries: mode === 'refresh' ? null : sortedEntries(rows),
-      processed: rows.length, total: visible.length, mode
+async function syncRange(session, state, job, record, range, refresh) {
+  requireJob(session, state, job);
+  if (record.complete && !record.pending && !refresh) return sortedEntries(record.complete);
+  const snapshot = record.pending ??= newSnapshot();
+  const mode = record.complete ? 'refresh' : 'initial';
+  let lastUpdate = -Infinity;
+  function publish(phase, force = false) {
+    requireJob(session, state, job);
+    if (!job.listeners.size) return;
+    // Cache hits can complete thousands of reads in one turn. Publish those changes in batches.
+    const time = performance.now();
+    if (!force && snapshot.results.size > 2 && time - lastUpdate < 150) return;
+    lastUpdate = time;
+    job.progress = {
+      entries: mode === 'refresh' ? null : sortedEntries(snapshot),
+      processed: snapshot.results.size, total: snapshot.listed ? snapshot.threads.size : null, phase, mode
     };
-    for (const callback of state.listeners) {
-      requireSyncSession(session, state);
-      callback(state.progress);
+    for (const callback of job.listeners) {
+      requireJob(session, state, job);
+      callback(job.progress);
     }
   }
-  publishProgress();
-  for (const [id, version] of visible) {
-    if (snapshot.results.has(id)) continue;
-    await readThread(session, state, snapshot, id, version);
-    publishProgress();
+  if (!snapshot.listed) {
+    publish('listing', true);
+    try { await listSnapshot(session, state, job, snapshot, range); }
+    catch (error) {
+      requireJob(session, state, job);
+      if (error.status === 400 || error.code === 'REPEATED_PAGE') record.pending = null;
+      throw error;
+    }
   }
-  requireSyncSession(session, state);
-  state.lastSnapshot = snapshot;
-  state.lastLimit = limit;
-  state.pending = null;
-  return sortedEntries(results());
+  publish('reading', true);
+  for (const [id, version] of snapshot.threads) {
+    if (snapshot.results.has(id)) continue;
+    const row = await readThread(session, state, job, id, version, range, record.complete?.results.get(id));
+    requireJob(session, state, job);
+    snapshot.results.set(id, row);
+    publish('reading', snapshot.results.size === snapshot.threads.size);
+  }
+  requireJob(session, state, job);
+  if (record.complete) {
+    for (const id of record.complete.threads.keys()) {
+      if (!snapshot.threads.has(id)) state.wholeThreads.delete(id);
+    }
+  }
+  record.pending = null;
+  record.complete = snapshot;
+  return sortedEntries(snapshot);
 }
 
-function sizeLimit(limit) {
-  if (!Number.isInteger(limit) || limit < 1) throw new RangeError('Thread limit must be a positive integer.');
-  return Math.min(limit, THREAD_LIMIT);
-}
-
-export function gmailHasMore(session, limit = THREAD_LIMIT) {
-  const state = syncSessions.get(session);
-  if (!state || state.token !== session?.token || !(session.expiresAt > Date.now())) return false;
-  const snapshot = state.pending?.listed ? state.pending : state.lastSnapshot;
-  return Boolean(snapshot && snapshot.threads.size > sizeLimit(limit));
-}
-
-// List up to 100 recently active threads. Hydrate the first requested IDs,
-// using only excerpts, headers, labels and dates.
-// A retry continues the current listing. A fresh refresh reuses only verified unchanged versions.
-export async function loadGmail(session, limit = THREAD_LIMIT, { onProgress } = {}) {
+// Fully list the interval before reading each unique thread. Only an exhausted page cursor is complete.
+export async function loadGmail(session, range, { onProgress, signal, refresh = false } = {}) {
   requireGmailSession(session);
-  limit = sizeLimit(limit);
+  signal?.throwIfAborted();
+  if (!validRange(range)) throw new RangeError('Choose a valid start and end date for Gmail activity.');
+  range = { startMs: range.startMs, endMs: range.endMs };
+  const key = range.startMs + ':' + range.endMs;
   let state = syncSessions.get(session);
   if (!state || state.token !== session.token) {
     discardSyncSession(session);
-    state = {
-      token: session.token, lastSnapshot: null, lastLimit: 0, pending: null,
-      running: null, runningLimit: 0, listeners: new Set(), progress: null,
-      allowance: INITIAL_DETAIL_ALLOWANCE, nextDetailAt: 0, cancelWait: null, controller: new AbortController()
-    };
+    state = { token: session.token, ranges: new Map(), wholeThreads: new Map(), budget: { allowance: 2, nextAt: 0 }, active: null };
     syncSessions.set(session, state);
   }
-  if (state.running && state.runningLimit !== limit) {
-    await state.running;
-    return loadGmail(session, limit, { onProgress });
+  let job = state.active;
+  if (job && (job.key !== key || job.controller.signal.aborted)) {
+    job.controller.abort();
+    job = null;
   }
-  if (typeof onProgress === 'function') {
-    state.listeners.add(onProgress);
-    if (state.progress) onProgress(state.progress);
+  if (!job) {
+    job = { key, controller: new AbortController(), listeners: new Set(), progress: null };
+    state.active = job;
+    if (!state.ranges.has(key)) state.ranges.set(key, { pending: null, complete: null });
+    job.promise = Promise.resolve().then(() => syncRange(session, state, job, state.ranges.get(key), range, refresh))
+      .catch(error => {
+        requireJob(session, state, job);
+        throw error;
+      }).finally(() => {
+        if (state.active === job) state.active = null;
+      });
   }
-  if (!state.running) {
-    state.runningLimit = limit;
-    state.running = syncSnapshot(session, state, limit).catch(error => {
-      if (state.controller.signal.aborted) requireSyncSession(session, state);
-      // An expired continuation token requires relisting; a revoked grant invalidates the entire cache.
-      if (error.status === 400) state.pending = null;
-      if (error.code === 'AUTH_REQUIRED' && syncSessions.get(session) === state) discardSyncSession(session);
-      throw error;
-    }).finally(() => {
-      state.running = null;
-      state.progress = null;
-      state.listeners.clear();
-    });
+  const abort = () => job.controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    if (onProgress) {
+      job.listeners.add(onProgress);
+      if (job.progress) onProgress(job.progress);
+    }
+    return await job.promise;
+  } finally {
+    job.listeners.delete(onProgress);
+    signal?.removeEventListener('abort', abort);
   }
-  return state.running;
 }

@@ -18,8 +18,8 @@ function tab(t) {
   const history = { replaceState: (_state, _title, href) => { location.href = href; } };
   globalThis.window = { location, crypto: webcrypto, sessionStorage, history };
   t.after(() => delete globalThis.window);
-  const start = () => {
-    beginGoogleRedirect(client);
+  const start = range => {
+    beginGoogleRedirect(client, range);
     return new URL(location.assign.mock.calls.at(-1).arguments[0]);
   };
   const callback = (state, overrides = {}) => new URLSearchParams({
@@ -48,10 +48,12 @@ test('consent uses strong unique state, current exact app path, one scope and an
 
 test('valid grant is returned once and scrubbed from history before the app receives it', t => {
   const { location, callback, storage, start } = tab(t);
-  const request = start();
+  const range = { startMs: Date.UTC(2025, 0, 4), endMs: Date.UTC(2025, 0, 5), days: null };
+  const request = start(range);
   const href = uri + '#' + callback(request.searchParams.get('state'));
   location.href = href;
   const result = takeGoogleRedirect();
+  assert.deepEqual(result.range, range);
   assert.deepEqual(result.grant, { access_token: 'fixture.only-test', token_type: 'Bearer', expires_in: 3599, scope });
   assert.equal(location.href, uri);
   assert.equal(storage.size, 0);
