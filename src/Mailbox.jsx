@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Mail, X } from 'lucide-react';
-import { connectGmail, forgetGmail, GMAIL_ACCOUNT, gmailHasMore, loadGmail, prepareGmail } from './gmail.js';
+import { connectGmail, forgetGmail, GMAIL_ACCOUNT, gmailHasMore, loadGmail, prepareGmail, verifyGmailGrant } from './gmail.js';
+import { beginGoogleRedirect, getGoogleRedirectUri } from './googleRedirect.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
 
 const PAGE_SIZE = 20;
@@ -11,7 +12,7 @@ const lockedState = {
 const expiredMessage = 'Your Gmail session has expired. Sign in again to view your workspace.';
 const quotaInfo = error => error.code === 'GMAIL_QUOTA' ? { kind: error.kind, retryAt: error.retryAt } : null;
 
-export function useMailbox() {
+export function useMailbox(consumeGoogleReturn) {
   const [state, setState] = useState(lockedState);
   const pending = useRef(null);
   const activeSession = useRef(null);
@@ -34,6 +35,7 @@ export function useMailbox() {
   }, [retryAt]);
 
   const lock = useCallback((error = '', quota = null) => {
+    pending.current?.controller?.abort();
     forgetGmail(activeSession.current);
     activeSession.current = null;
     pending.current = null;
@@ -41,6 +43,7 @@ export function useMailbox() {
   }, []);
 
   useEffect(() => () => {
+    pending.current?.controller?.abort();
     forgetGmail(activeSession.current);
     pending.current = null;
     activeSession.current = null;
@@ -69,15 +72,25 @@ export function useMailbox() {
     };
   }, [state.session, lock]);
 
-  async function sync(signIn, limit) {
+  // The callback was validated and scrubbed at boot, before the Google SDK can load.
+  useEffect(() => {
+    const result = consumeGoogleReturn?.();
+    if (result?.error) lock(result.error);
+    if (result?.grant) void sync('return', PAGE_SIZE, result.grant);
+  }, [consumeGoogleReturn, lock]);
+
+  async function sync(signIn, limit, grant) {
     if (pending.current || retryAt > Date.now()) return false;
-    const operation = {};
+    const operation = { controller: signIn ? new AbortController() : null };
     pending.current = operation;
     let session = activeSession.current;
     setState(previous => ({ ...previous, busy: true, error: '', quota: null }));
     try {
       if (signIn) {
-        session = await connectGmail(GOOGLE_CLIENT_ID);
+        const options = { signal: operation.controller.signal };
+        session = grant
+          ? await verifyGmailGrant(grant, options)
+          : await connectGmail(GOOGLE_CLIENT_ID, options);
         if (pending.current !== operation) {
           forgetGmail(session);
           return false;
@@ -111,7 +124,14 @@ export function useMailbox() {
   return {
     ...state,
     coolingDown: Boolean(retryAt && retryAt > Date.now()),
-    connect: () => !activeSession.current && sync(true, PAGE_SIZE),
+    connect: () => !activeSession.current && sync('popup', PAGE_SIZE),
+    connectInTab: () => {
+      if (activeSession.current || pending.current || retryAt > Date.now()) return;
+      try { beginGoogleRedirect(GOOGLE_CLIENT_ID); }
+      catch (error) { lock(error.message || 'Google sign-in could not start. Try again.'); }
+      // Leave the form usable if the user presses Back before completing sign-in.
+    },
+    cancelSignIn: () => { if (!activeSession.current && pending.current) lock('Sign-in canceled. You can try again.'); },
     refresh: () => sync(false, state.failedLimit ?? state.limit),
     loadMore: () => sync(false, Math.min(100, state.limit + PAGE_SIZE)),
     disconnect: () => lock()
@@ -123,29 +143,47 @@ function MailboxControls({ mailbox, onConnected }) {
   const { protocol, hostname, origin } = window.location;
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
   const webOrigin = window.origin !== 'null' && (protocol === 'https:' || (protocol === 'http:' && local));
-  const [copied, setCopied] = useState(false);
-  const originInput = useRef(null);
-
-  async function copyOrigin() {
+  const [inTab, setInTab] = useState(() =>
+    navigator.userAgentData?.mobile === true || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+  const [sdk, setSdk] = useState('loading');
+  const [sdkAttempt, setSdkAttempt] = useState(0);
+  const [copied, setCopied] = useState('');
+  async function copyValue(field) {
     try {
-      await navigator.clipboard.writeText(origin);
-      setCopied(true);
+      await navigator.clipboard.writeText(field.value);
+      setCopied(field.value);
     } catch {
-      originInput.current?.select();
+      field.focus();
+      field.select();
     }
   }
 
   useEffect(() => {
-    if (!session && webOrigin) {
-      // Preload on opening the connection form so the next click can open a popup.
-      prepareGmail().catch(() => {});
-    }
-  }, [session, webOrigin]);
+    if (session || !webOrigin || inTab) return;
+    let current = true;
+    setSdk('loading');
+    prepareGmail().then(
+      () => { if (current) setSdk('ready'); },
+      () => { if (current) setSdk('failed'); }
+    );
+    return () => { current = false; };
+  }, [session, webOrigin, inTab, sdkAttempt]);
 
-  async function submit(event) {
+  function submit(event) {
     event.preventDefault();
-    const connected = await mailbox.connect();
-    if (connected) onConnected?.();
+    if (inTab) mailbox.connectInTab();
+    else if (sdk === 'ready') void mailbox.connect().then(connected => { if (connected) onConnected?.(); });
+  }
+
+  function configValue(label, value) {
+    return <label className="oauth-config-field">{label}
+      <span className="origin-row">
+        <input aria-label={label} value={value} readOnly onFocus={e => e.target.select()} />
+        <button type="button" className="button-secondary" onClick={e => copyValue(e.currentTarget.previousElementSibling)}>{copied === value ? 'Copied' : 'Copy'}</button>
+      </span>
+    </label>;
   }
 
   return <>
@@ -170,14 +208,18 @@ function MailboxControls({ mailbox, onConnected }) {
         <button className="button-secondary" type="button" onClick={() => mailbox.disconnect()}>Sign out</button>
       </div> : <form onSubmit={submit}>
         <div className="dialog-actions">
-          <button className="button-primary" type="submit" disabled={busy || coolingDown}>{busy ? 'Connecting…' : 'Continue with Google'}</button>
+          <button className="button-primary" type="submit" disabled={busy || coolingDown || (!inTab && sdk !== 'ready')}>{busy ? 'Connecting…' : 'Continue with Google'}</button>
+          {busy && <button type="button" className="button-secondary" onClick={mailbox.cancelSignIn}>Cancel sign-in</button>}
         </div>
+        {!busy && <>
+          {!inTab && sdk === 'failed' && <p role="alert">Google sign-in could not load. <button type="button" className="signin-link" onClick={() => setSdkAttempt(n => n + 1)}>Try again</button> or use this tab.</p>}
+          <button type="button" className="signin-link switch-flow" onClick={() => {setSdk('loading'); setInTab(value => !value);}}>{inTab ? 'Use pop-up sign-in instead' : 'Use same-tab sign-in instead'}</button>
+        </>}
         <details className="oauth-help"><summary>Google sign-in setup</summary>
-          <p>If Google reports an origin mismatch, open the <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noreferrer">Web application OAuth client</a> in Google Cloud, add this exact address to <strong>Authorized JavaScript origins</strong> and save. Popup sign-in requires no redirect URI.</p>
-          <div className="origin-row">
-            <input ref={originInput} aria-label="Authorized JavaScript origin" value={origin} readOnly onFocus={e => e.target.select()} />
-            <button type="button" className="button-secondary" onClick={copyOrigin}>{copied ? 'Copied' : 'Copy'}</button>
-          </div>
+          <p>In the <a href="https://console.cloud.google.com/auth/clients?project=944869949060" target="_blank" rel="noreferrer">Google web client settings</a>, register the origin for pop-up sign-in and the full return address for same-tab sign-in.</p>
+          {configValue('Authorized JavaScript origin', origin)}
+          {configValue('Authorized redirect URI', getGoogleRedirectUri())}
+          <p>For your phone’s Google account chooser, open Fayfolio directly in Safari or Chrome. Google shows the accounts signed in to that browser.</p>
         </details>
       </form>}
   </>;

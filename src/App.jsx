@@ -52,8 +52,8 @@ function Filters({category,setCategory,stage,setStage,view,unread,setUnread}) {
   </div>;
 }
 
-export function App() {
-  const mailbox = useMailbox();
+export function App({ consumeGoogleReturn }) {
+  const mailbox = useMailbox(consumeGoogleReturn);
   useEffect(() => {
     if (mailbox.locked) document.title = 'Sign in · Fayfolio';
   }, [mailbox.locked]);

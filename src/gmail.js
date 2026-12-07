@@ -96,68 +96,104 @@ function quotaError(response, googleError, path) {
   return Object.assign(new Error(message), { code: 'GMAIL_QUOTA', kind, retryAt, status: response.status });
 }
 
-async function gmailGet(token, path, params = {}) {
-  const url = new URL(path, GMAIL_API);
-  url.search = new URLSearchParams(params);
-  let response;
-  try {
-    response = await fetch(url, {
-      headers: { Authorization: 'Bearer ' + token },
-      credentials: 'omit',
-      cache: 'no-store',
-      referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(20000)
-    });
-  } catch {
-    throw new Error('Gmail could not be reached. Check your connection and try again.');
-  }
-  if (response.status === 401) throw authError('Your Gmail session has expired. Connect again to refresh the dashboard.');
-  if (response.status === 403 || response.status === 429) {
-    const body = await response.json().catch(() => null);
-    const quota = quotaError(response, body?.error || {}, path);
-    if (quota) throw quota;
-    throw authError('Google denied Gmail access. Check the app permissions and sign in again.');
-  }
-  if (!response.ok) {
-    throw Object.assign(new Error('Gmail returned error ' + response.status + '. Try refreshing the dashboard.'), { status: response.status });
-  }
-  return response.json();
+function signInCancelled() {
+  return new DOMException('Google sign-in was cancelled.', 'AbortError');
 }
 
-export async function connectGmail(clientId) {
+async function gmailGet(token, path, params = {}, signal) {
+  if (signal?.aborted) throw signInCancelled();
+  const url = new URL(path, GMAIL_API);
+  url.search = new URLSearchParams(params);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, 20000);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    let response;
+    try {
+      response = await fetch(url, {
+        headers: { Authorization: 'Bearer ' + token },
+        credentials: 'omit',
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+        signal: controller.signal
+      });
+    } catch {
+      if (signal?.aborted) throw signInCancelled();
+      throw new Error('Gmail could not be reached. Check your connection and try again.');
+    }
+    if (response.status === 401) throw authError('Your Gmail session has expired. Connect again to refresh the dashboard.');
+    if (response.status === 403 || response.status === 429) {
+      const body = await response.json().catch(() => null);
+      const quota = quotaError(response, body?.error || {}, path);
+      if (quota) throw quota;
+      throw authError('Google denied Gmail access. Check the app permissions and sign in again.');
+    }
+    if (!response.ok) {
+      throw Object.assign(new Error('Gmail returned error ' + response.status + '. Try refreshing the dashboard.'), { status: response.status });
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function connectGmail(clientId, { signal } = {}) {
+  if (signal?.aborted) throw signInCancelled();
   clientId = String(clientId ?? '').trim();
   if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
     throw new Error('Enter a Google OAuth web client ID ending in .apps.googleusercontent.com.');
   }
-  if (!globalThis.google?.accounts?.oauth2) await prepareGmail();
-  const oauth = globalThis.google.accounts.oauth2;
-  const result = await new Promise((resolve, reject) => {
-    const client = oauth.initTokenClient({
-      client_id: clientId,
-      scope: READ_ONLY_SCOPE,
-      include_granted_scopes: false,
-      hint: GMAIL_ACCOUNT,
-      callback: response => {
-        if (response.error || !response.access_token) {
-          reject(new Error('Google did not grant access. Use the requested Gmail account and allow read access to continue.'));
-        } else {
-          resolve(response);
-        }
-      },
-      error_callback: error => reject(new Error(error.type === 'popup_failed_to_open'
-        ? 'Google sign-in was blocked. Allow pop-ups for this dashboard and try again.'
-        : 'Google sign-in was interrupted. Connect again when you are ready.'))
+  if (!globalThis.google?.accounts?.oauth2) {
+    // A popup must be opened during the initiating click. Preload and allow another click.
+    void prepareGmail().catch(() => {});
+    throw new Error('Google sign-in is loading. Select Continue with Google again in a moment.');
+  }
+  let timer, onAbort;
+  let result;
+  try {
+    result = await new Promise((resolve, reject) => {
+      onAbort = () => reject(signInCancelled());
+      signal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => reject(new Error('Google sign-in timed out. Close the old sign-in window and try again.')), 120000);
+      const client = globalThis.google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: READ_ONLY_SCOPE,
+        include_granted_scopes: false,
+        callback: resolve,
+        error_callback: error => reject(new Error(error?.type === 'popup_failed_to_open'
+          ? 'Google sign-in was blocked. Allow pop-ups for this dashboard and try again.'
+          : 'Google sign-in was interrupted. Connect again when you are ready.'))
+      });
+      client.requestAccessToken({ prompt: 'select_account' });
     });
-    client.requestAccessToken({ prompt: 'select_account' });
-  });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+  return verifyGmailGrant(result, { signal });
+}
+
+// Both Google flows must verify the mailbox before exposing a session or reading any thread.
+export async function verifyGmailGrant(result, { signal } = {}) {
+  if (signal?.aborted) throw signInCancelled();
+  const ttl = result?.expires_in;
+  const lifetime = typeof ttl === 'number' || (typeof ttl === 'string' && /^\d+(?:\.\d+)?$/.test(ttl)) ? Number(ttl) : NaN;
+  if (result?.error || typeof result?.access_token !== 'string' || !result.access_token.trim()) {
+    throw authError('Google did not grant access. Choose the requested Gmail account and allow read access to continue.');
+  }
+  if (!Number.isFinite(lifetime) || lifetime <= 0) {
+    throw authError('Google returned an expired or invalid session. Please sign in again.');
+  }
   const session = {
     token: result.access_token,
     email: GMAIL_ACCOUNT,
-    expiresAt: Date.now() + Number(result.expires_in) * 1000
+    expiresAt: Date.now() + Math.min(lifetime, 3600) * 1000
   };
   try {
-    requireGmailSession(session);
-    const profile = await gmailGet(session.token, 'profile', { fields: 'emailAddress' });
+    const profile = await gmailGet(session.token, 'profile', { fields: 'emailAddress' }, signal);
+    if (signal?.aborted) throw signInCancelled();
     if (profile.emailAddress?.toLowerCase() !== GMAIL_ACCOUNT) {
       await revokeGmail(session);
       throw authError('Choose ' + GMAIL_ACCOUNT + ' in Google sign-in. This dashboard is limited to that mailbox.');
@@ -166,6 +202,7 @@ export async function connectGmail(clientId) {
     return session;
   } catch (error) {
     forgetGmail(session);
+    if (signal?.aborted) throw signInCancelled();
     throw error;
   }
 }

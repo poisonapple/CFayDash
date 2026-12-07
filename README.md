@@ -24,11 +24,11 @@ For GitHub Pages, select **Settings → Pages → Deploy from a branch → fayfo
 The shared public Google web client ID is already configured in `src/config.js`. To use another web client in a separate deployment, set `VITE_GOOGLE_CLIENT_ID` before building.
 
 1. Enable the Gmail API in the Google Cloud project that owns the client. If the OAuth app is in testing, add `ccrystalfay@gmail.com` as a test user and allow the `gmail.readonly` scope.
-2. Open the deployed page and expand **Google sign-in setup** to copy its origin. The origin consists of the scheme, hostname, and any port. For the standard project URL `https://poisonapple.github.io/CFayDash/`, the origin is `https://poisonapple.github.io`. If GitHub displays a custom domain, use its origin instead.
-3. In [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients), select the configured **Web application** client, add the origin to **Authorized JavaScript origins**, and save. Leave **Authorized redirect URIs** empty for this popup flow.
-4. Open the site on a phone or computer and choose **Continue with Google**. Only the verified `ccrystalfay@gmail.com` mailbox can enter the dashboard. Sign out from **Gmail connected**.
+2. Open [Google Auth Platform → Clients](https://console.cloud.google.com/auth/clients?project=944869949060) and select the configured **Web application** client. Set **Authorized JavaScript origins** to include `https://poisonapple.github.io` and **Authorized redirect URIs** to include `https://poisonapple.github.io/CFayDash/`, including the trailing slash. Save both settings. **Google sign-in setup** on the sign-in page also shows the exact values for the current deployment.
+3. On a phone, open the site directly in Safari or Chrome, then tap **Continue with Google**. Google opens in that tab and can offer accounts signed in to that browser. Choosing `ccrystalfay@gmail.com` and granting Gmail read access returns to Fayfolio. If you use Back or decline, you can start again.
+4. Desktop browsers use Google's pop-up by default. You can switch between pop-up and same-tab sign-in before continuing. If a pop-up loses its connection, **Cancel sign-in** restores the form. Every successful sign-in verifies the Gmail profile before loading threads.
 
-For development, add `http://localhost:3000` as a separate origin and visit that address on the computer running the development server. To use the single-file distribution locally, serve its folder with `python3 -m http.server 3000 --bind 127.0.0.1` and visit `http://localhost:3000/Fayfolio.html`.
+For development, add `http://localhost:3000` as a separate origin, and register the full local return address (e.g. `http://localhost:3000/`) if using same-tab sign-in. Visit the app on the computer running the development server. To use the single-file distribution locally, serve its folder with `python3 -m http.server 3000 --bind 127.0.0.1` and visit `http://localhost:3000/Fayfolio.html`.
 
 ## Using the dashboard
 
