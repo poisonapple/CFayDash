@@ -1,0 +1,73 @@
+.thread-list { list-style: none; margin: 0; padding: 0; }
+.thread-row { display: flex; align-items: center; gap: 12px; min-width: 0; border-top: 1px solid var(--line); }
+.thread-open, .thread-tool { border: 0; font: inherit; color: var(--ink); background: transparent; cursor: pointer; }
+.thread-open { display: grid; grid-template-columns: auto minmax(100px, 1fr) minmax(98px, 15%) minmax(50px, 9%); gap: clamp(9px, 1.2vw, 20px); align-items: center; padding: 13px 0; flex: 1; min-width: 0; text-align: left; }
+.thread-row:hover { background: #f7f9f6; }
+.thread-avatar { display: inline-grid; width: 36px; height: 36px; place-items: center; border-radius: 9px; font-weight: 650; font-size: 13px; letter-spacing: -.2px; }
+.thread-tone-violet { background: #e7eee8; color: #375541; }
+.thread-tone-green { background: #ecf0d7; color: #526135; }
+.thread-tone-amber { background: #f6ecd9; color: #856429; }
+.thread-tone-blue { background: #eee8f4; color: #746183; }
+.thread-tone-gray { background: #eef0f3; color: #555d6e; }
+.thread-identity { display: grid; gap: 4px; min-width: 0; }
+.thread-identity strong, .thread-identity > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thread-identity strong { font-size: 14px; font-weight: 630; line-height: 1.3; }
+.thread-identity > span { color: var(--muted); font-size: 12px; }
+.thread-badge { padding: 4px 9px; display: inline-flex; gap: 5px; align-items: center; justify-self: start; border-radius: 50px; font-size: 11px; font-weight: 570; white-space: nowrap; }
+.thread-badge i { width: 5px; height: 5px; background: currentColor; border-radius: 50%; }
+.thread-open time { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }
+.thread-tool { width: 36px; height: 36px; display: inline-grid; place-items: center; border-radius: 7px; color: #777e78; flex-shrink: 0; padding: 0; }
+.thread-tool:hover, .thread-tool.is-saved { color: var(--purple); background: #edf2ec; }
+.thread-open:focus-visible, .thread-tool:focus-visible, .thread-detail :focus-visible { outline: 2px solid var(--purple); outline-offset: 2px; }
+.thread-empty { display: grid; justify-items: center; gap: 10px; padding: 42px 16px; color: var(--muted); text-align: center; }
+.thread-empty strong { color: var(--ink); font-size: 15px; }
+.thread-empty p { margin: 0; font-size: 13px; }
+.thread-detail { inset: 0; margin: auto; border: 1px solid var(--line); padding: 0; width: min(500px, calc(100% - 32px)); max-height: calc(100dvh - 48px); overflow-y: auto; border-radius: 16px; background: white; color: var(--ink); box-shadow: 0 18px 100px #25362b38; }
+.thread-detail::backdrop { background: #16251b55; }
+.thread-detail-head, .thread-detail-footer { display: flex; align-items: center; padding: 12px 20px; gap: 10px; }
+.thread-detail-head { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.thread-detail-head span, .thread-detail-head div, .thread-outline, .thread-detail-footer a { display: inline-flex; align-items: center; gap: 8px; }
+.thread-detail-head span { font-size: 13px; font-weight: 600; }
+.thread-detail-body { padding: 24px; }
+.thread-detail-body h2 { font-size: 25px; line-height: 1.2; letter-spacing: -.7px; margin: 12px 0 18px; overflow-wrap: anywhere; }
+.thread-detail-body h3 { font-size: 14px; margin: 0 0 10px; font-weight: 650; }
+.thread-sender { display: flex; align-items: center; gap: 11px; }
+.thread-sender .thread-avatar { flex-shrink: 0; }
+.thread-sender strong, .thread-sender small { display: block; overflow-wrap: anywhere; }
+.thread-sender strong { font-size: 13px; font-weight: 600; }
+.thread-sender small, .thread-detail-date { font-size: 12px; color: var(--muted); }
+.thread-sender small { margin-top: 2px; }
+.thread-detail-date { display: block; margin-top: 12px; }
+.thread-summary, .thread-tracking { margin: 20px 0 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.thread-summary p { color: #515b53; margin: 0; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.thread-stage, .thread-stage span { display: flex; align-items: center; gap: 10px; }
+.thread-stage { color: var(--muted); font-size: 13px; }
+.thread-stage span { position: relative; }
+.thread-stage svg { position: absolute; right: 10px; pointer-events: none; color: var(--ink); }
+.thread-stage select, .thread-outline { color: var(--ink); background: white; font: inherit; font-size: 13px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
+.thread-stage select { appearance: none; padding: 7px 32px 7px 10px; }
+.thread-tracking-action { font: inherit; font-size: 12px; color: var(--muted); border: 0; background: transparent; padding: 10px 0 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.thread-outline { padding: 8px 12px; }
+.thread-detail-footer { border-top: 1px solid var(--line); justify-content: flex-end; }
+.thread-detail-footer a { margin-right: auto; color: var(--purple); font-weight: 600; font-size: 13px; text-decoration: none; }
+@media (min-width: 641px) {
+  .thread-open.with-stage { grid-template-columns: auto minmax(0,1fr) minmax(96px,14%) minmax(76px,11%) minmax(50px,8%); }
+}
+.thread-mobile-stage { display: none; }
+.thread-sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.thread-stage-col { font-size: 12px; font-weight: 550; color: #546458; white-space: nowrap; }
+.thread-review { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 18px; padding: 10px 12px; border-radius: 8px; background: #f8f4e8; color: #6f5729; font-size: 13px; font-weight: 600; }
+@media (max-width: 640px) {
+  .thread-stage-col { display: none; }
+  .thread-mobile-stage { display: inline; flex-shrink: 0; }
+  .with-stage .thread-subtitle { display: flex; align-items: baseline; gap: 3px; }
+  .with-stage .thread-subtitle > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .thread-row { gap: 4px; }
+  .thread-open { grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px 10px; padding: 12px 0; }
+  .thread-open .thread-badge { display: none; }
+  .thread-open time { font-size: 11px; }
+  .thread-identity strong { font-size: 13px; }
+  .thread-avatar { width: 32px; height: 32px; font-size: 12px; }
+  .thread-tool { width: 32px; height: 34px; }
+  .thread-detail-body { padding: 19px; }
+}
