@@ -112,7 +112,7 @@ test('permission denial requires sign-in but quota exhaustion allows retry', asy
   t.mock.method(globalThis, 'fetch', async () => Response.json({ error: { errors: [{ reason }] } }, { status: 403 }));
   await assert.rejects(loadGmail(session()), err => err.code === 'AUTH_REQUIRED');
   reason = 'userRateLimitExceeded';
-  await assert.rejects(loadGmail(session()), err => !err.code && /limit/.test(err.message));
+  await assert.rejects(loadGmail(session()), err => err.code === 'GMAIL_QUOTA' && /limit/.test(err.message));
 });
 
 test('do not return threads when access expires during sync', async t => {

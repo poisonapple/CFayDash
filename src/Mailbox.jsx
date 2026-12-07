@@ -1,27 +1,47 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Mail, X } from 'lucide-react';
-import { connectGmail, forgetGmail, GMAIL_ACCOUNT, loadGmail, prepareGmail } from './gmail.js';
+import { connectGmail, forgetGmail, GMAIL_ACCOUNT, gmailHasMore, loadGmail, prepareGmail } from './gmail.js';
 import { GOOGLE_CLIENT_ID } from './config.js';
 
-const lockedState = { entries: [], live: false, locked: true, session: null, busy: false, error: '' };
+const PAGE_SIZE = 20;
+const lockedState = {
+  entries: [], live: false, locked: true, session: null, busy: false, error: '',
+  quota: null, limit: PAGE_SIZE, hasMore: false, failedLimit: null
+};
 const expiredMessage = 'Your Gmail session has expired. Sign in again to view your workspace.';
+const quotaInfo = error => error.code === 'GMAIL_QUOTA' ? { kind: error.kind, retryAt: error.retryAt } : null;
 
 export function useMailbox() {
   const [state, setState] = useState(lockedState);
   const pending = useRef(null);
   const activeSession = useRef(null);
+  const retryAt = state.quota?.retryAt;
 
-  const lock = useCallback((error = '') => {
+  // Only enable a manual retry after the cooldown. The timer never requests mail.
+  useEffect(() => {
+    if (!retryAt) return;
+    let timer;
+    function check() {
+      const remaining = retryAt - Date.now();
+      clearTimeout(timer);
+      if (remaining > 0) timer = setTimeout(check, Math.min(remaining, 2147483647));
+      else setState(previous => previous.quota?.retryAt === retryAt
+        ? { ...previous, quota: { ...previous.quota, retryAt: null } } : previous);
+    }
+    check();
+    window.addEventListener('focus', check);
+    return () => { clearTimeout(timer); window.removeEventListener('focus', check); };
+  }, [retryAt]);
+
+  const lock = useCallback((error = '', quota = null) => {
     forgetGmail(activeSession.current);
-    forgetGmail(pending.current?.candidate);
     activeSession.current = null;
     pending.current = null;
-    setState({ ...lockedState, error });
+    setState({ ...lockedState, error, quota });
   }, []);
 
   useEffect(() => () => {
     forgetGmail(activeSession.current);
-    forgetGmail(pending.current?.candidate);
     pending.current = null;
     activeSession.current = null;
   }, []);
@@ -34,7 +54,7 @@ export function useMailbox() {
       clearTimeout(timer);
       if (activeSession.current !== session) return;
       const remaining = session.expiresAt - Date.now();
-      if (remaining <= 0) void lock(expiredMessage);
+      if (remaining <= 0) lock(expiredMessage);
       else timer = setTimeout(checkExpiry, remaining);
     }
     checkExpiry();
@@ -49,54 +69,38 @@ export function useMailbox() {
     };
   }, [state.session, lock]);
 
-  async function connect() {
-    if (pending.current || activeSession.current) return false;
+  async function sync(signIn, limit) {
+    if (pending.current || retryAt > Date.now()) return false;
     const operation = {};
     pending.current = operation;
-    setState({ ...lockedState, busy: true });
-    let candidate;
+    let session = activeSession.current;
+    setState(previous => ({ ...previous, busy: true, error: '', quota: null }));
     try {
-      candidate = await connectGmail(GOOGLE_CLIENT_ID);
-      if (pending.current !== operation) {
-        forgetGmail(candidate);
-        return false;
+      if (signIn) {
+        session = await connectGmail(GOOGLE_CLIENT_ID);
+        if (pending.current !== operation) {
+          forgetGmail(session);
+          return false;
+        }
+        // connectGmail has checked the profile. A later quota error can be retried
+        // with this verified session, without reopening Google's consent popup.
+        activeSession.current = session;
+        setState(previous => ({ ...previous, session }));
       }
-      operation.candidate = candidate;
-      const entries = await loadGmail(candidate);
+      const entries = await loadGmail(session, limit);
       if (pending.current !== operation) return false;
-      activeSession.current = candidate;
-      setState({ entries, session: candidate, locked: false, live: true, busy: false, error: '' });
+      setState({ ...lockedState, entries, session, locked: false, live: true, limit, hasMore: gmailHasMore(session, limit) });
       return true;
     } catch (error) {
       if (pending.current !== operation) return false;
-      lock(error.message || 'Gmail could not be connected.');
-      return false;
-    } finally {
-      if (pending.current === operation) pending.current = null;
-    }
-  }
-
-  async function refresh() {
-    const session = activeSession.current;
-    if (!session || pending.current) return false;
-    if (session.expiresAt <= Date.now()) {
-      lock(expiredMessage);
-      return false;
-    }
-    const operation = {};
-    pending.current = operation;
-    setState(previous => ({ ...previous, busy: true, error: '' }));
-    try {
-      const entries = await loadGmail(session);
-      if (pending.current !== operation) return false;
-      setState(previous => ({ ...previous, entries, busy: false, error: '' }));
-      return true;
-    } catch (error) {
-      if (pending.current !== operation) return false;
-      if (error.code === 'AUTH_REQUIRED' || session.expiresAt <= Date.now()) {
-        lock(error.message || expiredMessage);
+      const message = error.message || 'Gmail could not be reached.';
+      if (!session || error.code === 'AUTH_REQUIRED' || session.expiresAt <= Date.now()) {
+        lock(message, quotaInfo(error));
       } else {
-        setState(previous => ({ ...previous, busy: false, error: (error.message || 'Gmail could not refresh.') + ' Showing your last successful sync.' }));
+        setState(previous => ({
+          ...previous, busy: false, quota: quotaInfo(error), failedLimit: limit,
+          error: message + (previous.live ? ' Showing your last successful sync.' : '')
+        }));
       }
       return false;
     } finally {
@@ -104,12 +108,18 @@ export function useMailbox() {
     }
   }
 
-  return { ...state, connect, refresh, disconnect: () => lock(),
-    clearError: () => setState(previous => ({ ...previous, error: '' })) };
+  return {
+    ...state,
+    coolingDown: Boolean(retryAt && retryAt > Date.now()),
+    connect: () => !activeSession.current && sync(true, PAGE_SIZE),
+    refresh: () => sync(false, state.failedLimit ?? state.limit),
+    loadMore: () => sync(false, Math.min(100, state.limit + PAGE_SIZE)),
+    disconnect: () => lock()
+  };
 }
 
 function MailboxControls({ mailbox, onConnected }) {
-  const { session, busy, error } = mailbox;
+  const { session, busy, error, quota, coolingDown } = mailbox;
   const { protocol, hostname, origin } = window.location;
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
   const webOrigin = window.origin !== 'null' && (protocol === 'https:' || (protocol === 'http:' && local));
@@ -141,10 +151,14 @@ function MailboxControls({ mailbox, onConnected }) {
   return <>
       <p className="mailbox-account"><Mail size={18} aria-hidden="true"/> {GMAIL_ACCOUNT}</p>
       <p>{session
-        ? 'Refresh to see new activity from your mailbox.'
+        ? (mailbox.live ? 'Refresh to see new activity from your mailbox.' : busy ? 'Your mailbox is verified. Loading recent conversations…' : 'Your mailbox is verified. You can retry loading it here while this session is active.')
         : 'Sign in with Google to view activity and opportunities from this mailbox. Fayfolio requests read-only Gmail access.'}</p>
-      <p className="mailbox-scope">Includes up to 100 threads active in the past 90 days. Email summaries stay in this tab.</p>
-      {error && <p className="error" role="alert">{error}</p>}
+      <p className="mailbox-scope">Starts with the latest 20 threads from the past 90 days. You can load up to 100. Email summaries stay in this tab.</p>
+      {error && <div className="error" role="alert">{error}
+        {quota && <div className="quota-guidance">
+          <a href="https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas?project=944869949060" target="_blank" rel="noreferrer">Check this project's Gmail API quotas</a>
+        </div>}
+      </div>}
       {!webOrigin ? <section className="oauth-help">
         <h3>Open Fayfolio at a web address</h3>
         <p>For the downloaded dashboard, put <code>Fayfolio.html</code> in its own folder. Open a terminal in that folder and run:</p>
@@ -152,11 +166,11 @@ function MailboxControls({ mailbox, onConnected }) {
         <p>Open <code>http://localhost:3000/Fayfolio.html</code> in your browser. In Google Cloud, add <strong>http://localhost:3000</strong> under <strong>Authorized JavaScript origins</strong>.</p>
         <p>If you use a hosted HTTPS dashboard, open it in its own browser tab and use the origin shown there.</p>
       </section> : session ? <div className="dialog-actions">
-        <button className="button-primary" type="button" disabled={busy} onClick={() => mailbox.refresh()}>{busy ? 'Refreshing…' : 'Refresh mailbox'}</button>
+        <button className="button-primary" type="button" disabled={busy || coolingDown} onClick={() => mailbox.refresh()}>{busy ? 'Loading…' : mailbox.live ? 'Refresh mailbox' : 'Retry inbox sync'}</button>
         <button className="button-secondary" type="button" onClick={() => mailbox.disconnect()}>Sign out</button>
       </div> : <form onSubmit={submit}>
         <div className="dialog-actions">
-          <button className="button-primary" type="submit" disabled={busy}>{busy ? 'Connecting…' : 'Continue with Google'}</button>
+          <button className="button-primary" type="submit" disabled={busy || coolingDown}>{busy ? 'Connecting…' : 'Continue with Google'}</button>
         </div>
         <details className="oauth-help"><summary>Google sign-in setup</summary>
           <p>If Google reports an origin mismatch, open the <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noreferrer">Web application OAuth client</a> in Google Cloud, add this exact address to <strong>Authorized JavaScript origins</strong> and save. Popup sign-in requires no redirect URI.</p>

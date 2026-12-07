@@ -136,8 +136,12 @@ function Workspace({mailbox}) {
       </header>
       <main>
         <div className="page-head"><div><h1>{sections[view].title}</h1><p>{sections[view].description}</p></div>
-          <div className="heading-actions">{mailbox.live && <button className="icon-button refresh" title="Refresh Gmail" aria-label="Refresh Gmail" disabled={mailbox.busy} onClick={async()=>{if (!await mailbox.refresh()) setAccount(true);}}><RefreshCw size={16}/></button>}<Period days={days} onChange={setDays}/></div>
+          <div className="heading-actions">{mailbox.live && <button className="icon-button refresh" title="Refresh Gmail" aria-label="Refresh Gmail" disabled={mailbox.busy || mailbox.coolingDown} onClick={async()=>{if (!await mailbox.refresh()) setAccount(true);}}><RefreshCw size={16}/></button>}<Period days={days} onChange={setDays}/></div>
         </div>
+        {mailbox.hasMore && <div className="sync-coverage">
+          <span>Loaded {entries.length} recent threads</span>
+          <button className="text-action" disabled={mailbox.busy || mailbox.coolingDown} onClick={async()=>{if (!await mailbox.loadMore()) setAccount(true);}}>{mailbox.busy ? 'Loading…' : 'Load more'}</button>
+        </div>}
         {mailbox.error && !account && <button className="connection-notice" onClick={()=>setAccount(true)}>{mailbox.error} · Manage connection</button>}
         {view==='Overview' ? <>
           <Overview entries={periodEntries} days={days} onNavigate={navigate} onCategory={onCategory}/>

@@ -30,3 +30,4 @@ main{padding:30px clamp(22px,2.8vw,48px) 40px;max-width:1710px;margin:auto}.page
 .access-card input{min-width:0}
 @media(max-width:480px){.access-brand{padding:20px 22px}.access-card .dialog-body,.access-card .sign-in-body{padding:23px 22px}}
 .mailbox-signin{display:grid;gap:14px;margin-top:16px}.mailbox-signin>p{font-size:14px;color:var(--muted)}.mailbox-signin>.mailbox-account{color:var(--ink)}.mailbox-signin>.mailbox-scope{font-size:12px}.mailbox-signin .oauth-help{margin-top:12px}.mailbox-signin .oauth-help input{width:100%;border:1px solid var(--line);padding:6px 9px;border-radius:5px}
+.sync-coverage{display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin:-8px 0 18px}.sync-coverage .text-action{padding:0}.quota-guidance{margin-top:7px}.quota-guidance a{color:inherit;text-decoration:underline}.quota-guidance p{margin-bottom:6px}

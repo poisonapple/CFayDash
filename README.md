@@ -34,6 +34,13 @@ For development, add `http://localhost:3000` as a separate origin and visit that
 
 Choose 7, 30, or 90 days to scope the overview and lists. Search threads by subject, sender, organization, category, or summary. Select a thread to read its brief, open the original in Gmail, save it, or change its opportunity stage. The reply queue surfaces likely requests. Mark a request reviewed to clear it locally. A newer live message can bring the thread back.
 
-Live sync reads up to 100 Gmail threads active in the last 90 days. It retrieves headers, labels, dates and excerpts and groups conversations by their latest message date. Categories, stages, and reply flags are suggestions based on message text and direction. Use the register to review opportunities or add a missed thread.
+Live sync lists up to 100 Gmail threads active in the last 90 days and opens the latest 20. Use **Load more** to include older conversations, 20 at a time. A manual retry resumes interrupted reads in the same tab. Refresh reuses a thread summary when Gmail reports its version is unchanged. It retrieves headers, labels, dates and excerpts and groups conversations by their latest message date. Categories, stages, and reply flags are suggestions based on message text and direction. Use the register to review opportunities or add a missed thread.
 
 The browser contacts Google directly. Message content and access tokens stay in memory. Reloading, signing out, or an expired Gmail session returns to sign-in. Bookmarks, review markers, and manual opportunity decisions persist on the browser that created them. These controls only organize the dashboard.
+
+
+## If Gmail reports a request limit
+
+The alert identifies the request that failed and, when Google supplies it, the quota reason and retry time. Leave the tab open. Once the displayed wait ends, retry in the same tab. **Retry inbox sync** reuses the verified sign-in until the token expires. A quota error during account verification requires another sign-in attempt after the wait.
+
+For a daily limit, a zero quota, or a recurring limit, the project owner can check [Gmail API quotas for the Fayfolio Google Cloud project](https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas?project=944869949060). Compare the affected quota’s current usage and effective limit. A zero limit requires a project configuration change or quota adjustment before that request can succeed. The app does not automatically resend failed sync requests.

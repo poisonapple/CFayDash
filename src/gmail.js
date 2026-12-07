@@ -38,6 +38,64 @@ function authError(message) {
   return Object.assign(new Error(message), { code: 'AUTH_REQUIRED' });
 }
 
+// Google can return legacy Gmail reasons and structured google.rpc details together.
+// Only known reason names are displayed. Messages and metadata may contain private identifiers.
+const quotaReasons = new Set([
+  'dailyLimitExceeded', 'dailyLimitExceededUnreg', 'userRateLimitExceeded', 'rateLimitExceeded',
+  'quotaExceeded', 'RATE_LIMIT_EXCEEDED', 'QUOTA_EXCEEDED', 'RESOURCE_EXHAUSTED'
+]);
+
+function quotaError(response, googleError, path) {
+  const details = Array.isArray(googleError.details) ? googleError.details : [];
+  const info = details.find(d => d?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo');
+  const limit = info?.metadata || {};
+  const failure = details.find(d => d?.['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure');
+  const violations = Array.isArray(failure?.violations) ? failure.violations : [];
+  const errors = Array.isArray(googleError.errors) ? googleError.errors : [];
+  const reasons = [info?.reason, ...errors.map(e => e?.reason), googleError.status].filter(reason => quotaReasons.has(reason));
+  if (response.status !== 429 && !reasons.length && !failure) return null;
+
+  const operation = path === 'profile' ? 'verifying your Gmail account'
+    : path.includes('/') ? 'reading a conversation' : 'listing inbox activity';
+  const reason = reasons[0] || (failure ? 'QuotaFailure' : 'HTTP 429');
+  const limitName = [limit.quota_limit, limit.quota_unit, ...violations.map(v => v?.quotaId)].join(' ');
+  const perUser = reasons.includes('userRateLimitExceeded') || /peruser|\{user\}/i.test(limitName);
+  const perProject = /perproject|\{project\}/i.test(limitName);
+  const zero = [limit.quota_limit_value, ...violations.map(v => v?.quotaValue)].some(value => value === 0 || value === '0');
+  let kind, explanation, action;
+  if (zero) {
+    kind = 'project';
+    explanation = 'The Google Cloud project has a Gmail quota limit of zero';
+    action = 'Ask the project owner to review its Gmail API quotas.';
+  } else if (reasons.some(r => r.startsWith('dailyLimit')) || /perday|\/d(?:ay)?(?:\/|$|\s)/i.test(limitName)) {
+    kind = 'daily';
+    explanation = 'The daily Gmail request limit was reached';
+    action = 'Try again after the daily quota resets, or ask the project owner to review its Gmail API quotas.';
+  } else if (response.status === 429 || reasons.some(r => /rate.?limit/i.test(r)) || /perminute|persecond|\/(min|s)\//i.test(limitName)) {
+    kind = 'rate';
+    explanation = perUser ? 'The Gmail request rate limit for this account was reached'
+      : perProject ? 'The Google Cloud project’s Gmail request rate limit was reached' : 'The Gmail request rate limit was reached';
+  } else {
+    kind = 'other';
+    explanation = 'A Gmail quota limit was reached';
+    action = 'Check the Gmail API quotas in Google Cloud for the affected limit and its reset period.';
+  }
+
+  const now = Date.now();
+  const header = response.headers.get('Retry-After')?.trim() || '';
+  // HTTP permits a whole number of seconds or an HTTP date. Reject malformed dates/overflow.
+  const headerTime = /^\d+$/.test(header) ? now + Number(header) * 1000
+    : /GMT$/i.test(header) ? Date.parse(header) : NaN;
+  const retryInfo = details.find(d => d?.['@type'] === 'type.googleapis.com/google.rpc.RetryInfo');
+  const delay = /^(\d+(?:\.\d{1,9})?)s$/.exec(retryInfo?.retryDelay || '');
+  const rpcTime = delay ? now + Math.ceil(Number(delay[1]) * 1000) : NaN;
+  const hints = [headerTime, rpcTime].filter(t => t > now && Number.isFinite(new Date(t).getTime()));
+  const retryAt = kind === 'project' ? null : hints.length ? Math.max(...hints) : kind === 'rate' ? now + 60000 : null;
+  if (retryAt) action = 'Try again after ' + new Date(retryAt).toLocaleString() + '.';
+  const message = explanation + ' while ' + operation + ' (' + reason + '). ' + action;
+  return Object.assign(new Error(message), { code: 'GMAIL_QUOTA', kind, retryAt, status: response.status });
+}
+
 async function gmailGet(token, path, params = {}) {
   const url = new URL(path, GMAIL_API);
   url.search = new URLSearchParams(params);
@@ -54,13 +112,12 @@ async function gmailGet(token, path, params = {}) {
     throw new Error('Gmail could not be reached. Check your connection and try again.');
   }
   if (response.status === 401) throw authError('Your Gmail session has expired. Connect again to refresh the dashboard.');
-  if (response.status === 403) {
-    const detail = await response.json().catch(() => ({}));
-    const quota = detail.error?.errors?.some(item => ['rateLimitExceeded', 'userRateLimitExceeded', 'dailyLimitExceeded', 'quotaExceeded'].includes(item.reason));
-    if (quota) throw new Error('The Gmail request limit has been reached. Try again later.');
+  if (response.status === 403 || response.status === 429) {
+    const body = await response.json().catch(() => null);
+    const quota = quotaError(response, body?.error || {}, path);
+    if (quota) throw quota;
     throw authError('Google denied Gmail access. Check the app permissions and sign in again.');
   }
-  if (response.status === 429) throw new Error('Gmail is receiving too many requests. Wait a minute and try again.');
   if (!response.ok) {
     throw Object.assign(new Error('Gmail returned error ' + response.status + '. Try refreshing the dashboard.'), { status: response.status });
   }
@@ -116,6 +173,7 @@ export async function connectGmail(clientId) {
 // Signing out on this device should leave other signed-in devices connected.
 export function forgetGmail(session) {
   if (!session) return;
+  syncSessions.delete(session);
   session.token = '';
   session.expiresAt = 0;
 }
@@ -228,41 +286,122 @@ function requireGmailSession(session) {
   }
 }
 
-// Scan up to the first 100 threads active in the last 90 days. Retrieve only
-// excerpts, headers, labels and dates; Gmail bodies and attachments stay in Gmail.
-export async function loadGmail(session) {
+const syncSessions = new WeakMap();
+const DETAIL_CONCURRENCY = 2;
+
+function requireSyncSession(session, state) {
   requireGmailSession(session);
-  const threads = [];
-  let pageToken;
-  do {
-    requireGmailSession(session);
-    const result = await gmailGet(session.token, 'threads', {
-      q: 'newer_than:90d -is:chat',
-      maxResults: String(THREAD_LIMIT - threads.length),
-      fields: 'threads(id),nextPageToken',
-      ...(pageToken ? { pageToken } : {})
-    });
-    threads.push(...(result.threads || []));
-    pageToken = result.nextPageToken;
-  } while (pageToken && threads.length < THREAD_LIMIT);
-  const entries = [];
-  for (let i = 0; i < threads.length; i += 5) {
-    requireGmailSession(session);
-    const batch = await Promise.all(threads.slice(i, i + 5).map(async ({id}) => {
-      try {
-        const thread = await gmailGet(session.token, 'threads/' + encodeURIComponent(id), {
-          format: 'full',
-          fields: 'id,messages(internalDate,labelIds,snippet,payload/headers)'
-        });
-        return summarizeThread(thread);
-      } catch (error) {
-        // If a thread disappeared between listing and reading, continue the sync.
-        if (error.status === 404) return null;
-        throw error;
-      }
-    }));
-    entries.push(...batch.filter(Boolean));
+  if (session.token !== state.token || syncSessions.get(session) !== state) {
+    throw authError('Your Gmail session changed. Refresh with the connected account.');
   }
+}
+
+function newSnapshot() {
+  return { threads: new Map(), results: new Map(), pageToken: '', listed: false };
+}
+
+async function listSnapshot(session, state, snapshot) {
+  while (!snapshot.listed) {
+    requireSyncSession(session, state);
+    const page = await gmailGet(state.token, 'threads', {
+      q: 'newer_than:90d -is:chat',
+      maxResults: String(THREAD_LIMIT - snapshot.threads.size),
+      fields: 'threads(id,historyId),nextPageToken',
+      ...(snapshot.pageToken ? { pageToken: snapshot.pageToken } : {})
+    });
+    requireSyncSession(session, state);
+    for (const thread of page.threads || []) {
+      if (thread.id) snapshot.threads.set(thread.id, thread.historyId);
+      if (snapshot.threads.size >= THREAD_LIMIT) break;
+    }
+    snapshot.pageToken = page.nextPageToken;
+    snapshot.listed = !snapshot.pageToken || snapshot.threads.size >= THREAD_LIMIT;
+  }
+}
+
+async function readThread(session, state, snapshot, id, listedVersion) {
+  requireSyncSession(session, state);
+  const cached = state.lastSnapshot?.results.get(id);
+  if (listedVersion && cached?.historyId === listedVersion) {
+    snapshot.results.set(id, cached);
+    return;
+  }
+  try {
+    const thread = await gmailGet(state.token, 'threads/' + encodeURIComponent(id), {
+      format: 'full',
+      fields: 'id,historyId,messages(internalDate,labelIds,snippet,payload/headers)'
+    });
+    requireSyncSession(session, state);
+    snapshot.results.set(id, {
+      historyId: thread.historyId || listedVersion,
+      entry: summarizeThread(thread)
+    });
+  } catch (error) {
+    // A deleted thread is complete for this listing but must never enter the refresh cache.
+    if (error.status !== 404) throw error;
+    snapshot.results.set(id, { entry: null });
+  }
+}
+
+async function syncSnapshot(session, state, limit) {
+  // Expanding a completed view is part of the same listing. Explicit refresh gets new versions.
+  const expand = state.lastSnapshot && limit > state.lastLimit;
+  const snapshot = state.pending ??= expand ? state.lastSnapshot : newSnapshot();
+  await listSnapshot(session, state, snapshot);
+  const visible = [...snapshot.threads].slice(0, limit);
+  const outstanding = visible.filter(([id]) => !snapshot.results.has(id));
+  for (let i = 0; i < outstanding.length; i += DETAIL_CONCURRENCY) {
+    requireSyncSession(session, state);
+    // Let both requests settle before allowing a retry. A successful sibling stays in the snapshot.
+    const batch = await Promise.allSettled(outstanding.slice(i, i + DETAIL_CONCURRENCY)
+      .map(([id, version]) => readThread(session, state, snapshot, id, version)));
+    const failed = batch.find(result => result.reason?.code === 'AUTH_REQUIRED')
+      || batch.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+  requireSyncSession(session, state);
+  const values = visible.map(([id]) => snapshot.results.get(id));
+  state.lastSnapshot = snapshot;
+  state.lastLimit = limit;
+  state.pending = null;
+  return values.map(result => result.entry).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
+}
+
+function sizeLimit(limit) {
+  if (!Number.isInteger(limit) || limit < 1) throw new RangeError('Thread limit must be a positive integer.');
+  return Math.min(limit, THREAD_LIMIT);
+}
+
+export function gmailHasMore(session, limit = THREAD_LIMIT) {
+  const state = syncSessions.get(session);
+  if (!state || state.token !== session?.token || !(session.expiresAt > Date.now())) return false;
+  const snapshot = state.pending?.listed ? state.pending : state.lastSnapshot;
+  return Boolean(snapshot && snapshot.threads.size > sizeLimit(limit));
+}
+
+// List up to 100 recently active threads. Hydrate the first requested IDs,
+// using only excerpts, headers, labels and dates.
+// A retry continues the current listing. A fresh refresh reuses only verified unchanged versions.
+export async function loadGmail(session, limit = THREAD_LIMIT) {
   requireGmailSession(session);
-  return entries.sort((a, b) => b.timestamp - a.timestamp);
+  limit = sizeLimit(limit);
+  let state = syncSessions.get(session);
+  if (!state || state.token !== session.token) {
+    state = { token: session.token, lastSnapshot: null, lastLimit: 0, pending: null, running: null, runningLimit: 0 };
+    syncSessions.set(session, state);
+  }
+  if (state.running && state.runningLimit !== limit) {
+    await state.running;
+    return loadGmail(session, limit);
+  }
+  if (!state.running) {
+    state.runningLimit = limit;
+    state.running = syncSnapshot(session, state, limit).catch(error => {
+      // An expired continuation token requires relisting; a revoked grant invalidates the entire cache.
+      if (error.status === 400) state.pending = null;
+      if (error.code === 'AUTH_REQUIRED' && syncSessions.get(session) === state) syncSessions.delete(session);
+      throw error;
+    }).finally(() => { state.running = null; });
+  }
+  return state.running;
 }
